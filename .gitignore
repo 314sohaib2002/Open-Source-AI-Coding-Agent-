@@ -1,0 +1,23 @@
+# Secrets — never commit (encrypted, but extractable; see OWNER-README)
+sealed-credentials.json
+.env
+
+# Conversation logs / local data
+0.json
+*.db
+
+# Build artifacts & packages
+build/
+dist/
+*.vsix
+*.exe
+Code_agen_v1.2/
+Code_agen_v1.2.zip
+AI_Coding_Agent.spec
+
+# Dependencies
+node_modules/
+
+# Python
+__pycache__/
+*.pyc

@@ -1,0 +1,147 @@
+{
+  "name": "ai-coding-agent",
+  "displayName": "AI Coding Agent",
+  "description": "Your local AI pair-programmer — chat, run tools, and fix code inside VS Code.",
+  "version": "1.4.1",
+  "publisher": "your-team",
+  "author": "Your Team",
+  "license": "MIT",
+  "icon": "media/icon.png",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/your-team/ai-coding-agent"
+  },
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Other",
+    "Machine Learning"
+  ],
+  "keywords": [
+    "ai",
+    "coding assistant",
+    "claude",
+    "copilot",
+    "pair programming"
+  ],
+  "activationEvents": [],
+  "main": "./out/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "ai-coding-agent",
+          "title": "AI Coding Agent",
+          "icon": "media/robot.svg"
+        }
+      ]
+    },
+    "views": {
+      "ai-coding-agent": [
+        {
+          "type": "webview",
+          "id": "aiCodingAgent.chatView",
+          "name": "Chat"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "aiCodingAgent.openChat",
+        "title": "AI Coding Agent: Open Chat"
+      },
+      {
+        "command": "aiCodingAgent.reconnect",
+        "title": "AI Coding Agent: Reconnect"
+      },
+      {
+        "command": "aiCodingAgent.clearConversation",
+        "title": "AI Coding Agent: Clear Conversation"
+      },
+      {
+        "command": "aiCodingAgent.newChat",
+        "title": "AI Coding Agent: New Chat",
+        "icon": "$(add)"
+      },
+      {
+        "command": "aiCodingAgent.showHistory",
+        "title": "AI Coding Agent: Chat History",
+        "icon": "$(history)"
+      },
+      {
+        "command": "aiCodingAgent.exportConversation",
+        "title": "AI Coding Agent: Export Conversation",
+        "icon": "$(desktop-download)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "aiCodingAgent.newChat",
+          "when": "view == aiCodingAgent.chatView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "aiCodingAgent.showHistory",
+          "when": "view == aiCodingAgent.chatView",
+          "group": "navigation@2"
+        },
+        {
+          "command": "aiCodingAgent.exportConversation",
+          "when": "view == aiCodingAgent.chatView",
+          "group": "navigation@3"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "AI Coding Agent",
+      "properties": {
+        "aiCodingAgent.model": {
+          "type": "string",
+          "enum": [
+            "claude-haiku-4-5",
+            "claude-sonnet-5"
+          ],
+          "default": "claude-haiku-4-5",
+          "description": "The model to use."
+        },
+        "aiCodingAgent.maxTokens": {
+          "type": "number",
+          "default": 16000,
+          "description": "Maximum tokens per response."
+        },
+        "aiCodingAgent.temperature": {
+          "type": "number",
+          "default": 0.2,
+          "description": "Sampling temperature. Lower (~0.2) is best for coding — more deterministic and accurate. Ignored by models that reject sampling params (Opus 4.7/4.8)."
+        },
+        "aiCodingAgent.pythonPath": {
+          "type": "string",
+          "default": "python",
+          "description": "Path to the Python interpreter used to run the agent server."
+        },
+        "aiCodingAgent.serverPath": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Absolute path to `agent_server.py`. If empty, the extension looks for it in the workspace root and its parent."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "bundle": "node scripts/bundle-backend.js",
+    "seal": "node scripts/seal-credentials.js",
+    "package": "npm run bundle && npm run compile && vsce package",
+    "publish": "npm run bundle && npm run compile && vsce publish"
+  },
+  "devDependencies": {
+    "@types/node": "^18.0.0",
+    "@types/vscode": "^1.75.0",
+    "@vscode/vsce": "^2.24.0",
+    "typescript": "^5.3.0"
+  }
+}

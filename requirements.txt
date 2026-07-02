@@ -1,0 +1,10 @@
+# AI Coding Agent — Python backend dependencies
+# Install with:  pip install -r requirements.txt
+
+# Core — required
+anthropic>=0.40.0          # Claude API client (streaming, tool use, prompt caching)
+python-dotenv>=1.0.0       # loads ANTHROPIC_API_KEY / ANTHROPIC_ENDPOINT from .env
+
+# VBA / Excel support — optional (features degrade gracefully if missing)
+oletools>=0.60             # read_vba: extract VBA macros from .xlsm/.xlsb/.docm
+pywin32>=306 ; sys_platform == "win32"   # import_vba_module / run_excel_macro via Excel COM (Windows + Excel)

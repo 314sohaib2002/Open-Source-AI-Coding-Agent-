@@ -1,0 +1,15 @@
+.vscode/**
+src/**
+scripts/**
+OWNER-README.md
+DEPLOYMENT.md
+**/*.map
+**/*.ts
+tsconfig.json
+.gitignore
+node_modules/**
+!out/**
+!server/**
+!media/**
+**/__pycache__/**
+**/*.pyc

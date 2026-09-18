@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
+import binascii
 import ipaddress
 import json
 import re
@@ -58,6 +60,7 @@ CREDENTIAL_STORE = SecureCredentialStore(APP_DIR / ".data" / "credentials.dpapi"
 
 MAX_TEXT_CHARS = 400 * 1024
 MAX_IMAGE_BASE64_CHARS = 6 * 1024 * 1024
+MAX_TOTAL_ATTACHMENT_CHARS = 16 * 1024 * 1024
 MAX_ATTACHMENTS = 20
 MAX_MESSAGE_CHARS = 200 * 1024
 PERMISSION_TIMEOUT_SECONDS = 300
@@ -153,6 +156,7 @@ def _validated_attachments(items: Any) -> List[Dict[str, str]]:
     if not isinstance(items, list) or len(items) > MAX_ATTACHMENTS:
         raise ValueError(f"A message can contain at most {MAX_ATTACHMENTS} attachments.")
     result: List[Dict[str, str]] = []
+    total_chars = 0
     for item in items:
         if not isinstance(item, dict):
             raise ValueError("Invalid attachment payload.")
@@ -162,19 +166,29 @@ def _validated_attachments(items: Any) -> List[Dict[str, str]]:
             body = str(item.get("text") or "")
             if len(body) > MAX_TEXT_CHARS:
                 raise ValueError(f'Text attachment "{name}" is larger than 400 KB.')
+            total_chars += len(body)
             result.append({"kind": "text", "name": name, "text": body})
         elif kind == "image":
             data = str(item.get("data") or "")
             if len(data) > MAX_IMAGE_BASE64_CHARS:
                 raise ValueError(f'Image attachment "{name}" is too large.')
+            if not data:
+                raise ValueError(f'Image attachment "{name}" is empty.')
+            try:
+                base64.b64decode(data, validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise ValueError(f'Image attachment "{name}" is not valid base64.') from exc
             media_type = str(item.get("media_type") or "")
             if media_type not in {"image/jpeg", "image/png", "image/gif", "image/webp"}:
                 raise ValueError(f'Unsupported image type for "{name}".')
+            total_chars += len(data)
             result.append(
                 {"kind": "image", "name": name, "data": data, "media_type": media_type}
             )
         else:
             raise ValueError(f'Unsupported attachment kind for "{name}".')
+        if total_chars > MAX_TOTAL_ATTACHMENT_CHARS:
+            raise ValueError("The combined attachments are too large (maximum 16 MB encoded).")
     return result
 
 
@@ -257,16 +271,17 @@ class WebAgentSession:
         resolved = Path(path).resolve()
         key = str(resolved).casefold()
         action_name = str(action or "Edit")
+        normalized_action = action_name.lower()
         state = self._turn_file_changes.get(key)
         if state is None:
             state = {
                 "path": resolved,
                 "before": str(old or ""),
-                "beforeExists": action_name.lower() != "create",
+                "beforeExists": not normalized_action.startswith("create"),
             }
             self._turn_file_changes[key] = state
         state["after"] = str(new or "")
-        state["afterExists"] = action_name.lower() != "delete"
+        state["afterExists"] = not normalized_action.startswith("delete")
         state["action"] = action_name
 
         additions, deletions = _line_change_counts(state["before"], state["after"])
@@ -284,7 +299,7 @@ class WebAgentSession:
                 "path": display_path,
                 "additions": additions,
                 "deletions": deletions,
-                "action": action_name.lower(),
+                "action": normalized_action,
                 "changed": changed,
             }
         )
@@ -307,8 +322,8 @@ class WebAgentSession:
         self.emit({"type": "context", **self.agent.context_stats()})
 
     def set_workspace(self, value: str) -> None:
-        if self._compacting:
-            raise ValueError("Wait for context compaction to finish before changing workspace.")
+        if self.agent.is_busy or self._compacting:
+            raise ValueError("Wait for the current operation before changing workspace.")
         candidate = Path(value or PROJECT_DIR).expanduser().resolve()
         if not candidate.is_dir():
             raise ValueError("Workspace must be an existing directory.")
@@ -318,7 +333,7 @@ class WebAgentSession:
         self.emit({"type": "workspace", "path": str(candidate)})
 
     def connect(self, message: Dict[str, Any]) -> None:
-        if self.agent.is_processing or self._compacting:
+        if self.agent.is_busy or self._compacting:
             raise ValueError("Stop the current response before reconnecting.")
         credentials = BedrockCredentials.from_values(
             access_key=message.get("accessKey", ""),
@@ -388,7 +403,7 @@ class WebAgentSession:
         threading.Thread(target=run, daemon=True).start()
 
     def forget_credentials(self) -> None:
-        if self.agent.is_processing or self._compacting:
+        if self.agent.is_busy or self._compacting:
             raise ValueError("Stop the current response before forgetting credentials.")
         CREDENTIAL_STORE.clear()
         self.agent.client = None
@@ -400,7 +415,7 @@ class WebAgentSession:
     def start_chat(self, message: Dict[str, Any]) -> None:
         if self.credentials is None:
             raise ValueError("Connect to AWS Bedrock first.")
-        if self.agent.is_processing or self._compacting:
+        if self.agent.is_busy or self._compacting:
             raise ValueError("The agent is already processing a request.")
 
         text = str(message.get("text") or "")
@@ -488,7 +503,7 @@ class WebAgentSession:
         """Compact saved model context without removing the visible transcript."""
         if self.credentials is None:
             raise ValueError("Connect to AWS Bedrock before compacting context.")
-        if self.agent.is_processing or self._compacting:
+        if self.agent.is_busy or self._compacting:
             raise ValueError("Wait for the current operation before compacting context.")
         model = str(message.get("model") or DEFAULT_BEDROCK_MODEL).strip()
         if not model or len(model) > 256:
@@ -532,7 +547,7 @@ class WebAgentSession:
 
     def set_agent_access(self, message: Dict[str, Any]) -> None:
         """Toggle session-scoped terminal and file-change auto-approval."""
-        if self.agent.is_processing or self._compacting:
+        if self.agent.is_busy or self._compacting:
             raise ValueError("Wait for the current operation before changing agent access.")
         enabled = bool(message.get("enabled"))
         mode = str(message.get("mode") or "agent").lower()
@@ -592,7 +607,7 @@ class WebAgentSession:
         holder["event"].set()
 
     def clear(self) -> None:
-        if self.agent.is_processing or self._compacting:
+        if self.agent.is_busy or self._compacting:
             raise ValueError("Stop the current response before clearing the conversation.")
         self.agent.clear_messages()
         self.emit({"type": "cleared"})
@@ -600,7 +615,7 @@ class WebAgentSession:
 
     def delete_session(self, session_id: str) -> None:
         """Delete one explicitly selected saved model-context file."""
-        if self.agent.is_processing or self._compacting:
+        if self.agent.is_busy or self._compacting:
             raise ValueError("Wait for the current operation before deleting a chat.")
         target_id = _validated_session_id(session_id)
         target = SESSION_DIR / f"{target_id}.json"
@@ -620,6 +635,7 @@ class WebAgentSession:
         self.emit({"type": "session_deleted", "sessionId": target_id})
 
     def stop(self) -> None:
+        was_busy = self.agent.is_busy
         self.agent.stop_processing()
         with self._permission_lock:
             pending = list(self._pending.values())
@@ -627,7 +643,11 @@ class WebAgentSession:
         for holder in pending:
             holder["approved"] = False
             holder["event"].set()
-        self.emit({"type": "done"})
+        # A busy worker emits `done` from _chat_complete only after its model
+        # call/tool process and session save have actually finished. Emitting
+        # here used to enable Send early and corrupt history with two workers.
+        if not was_busy:
+            self.emit({"type": "done"})
 
     def close(self) -> None:
         self.closed = True

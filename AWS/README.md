@@ -91,12 +91,28 @@ then removes both the browser transcript and its backend context file. Sent atta
 user message (including an immediate image preview), while text contents and
 image data are passed to the backend model context. Only attachment metadata is
 saved in browser transcript history, avoiding large base64 images in storage.
+Combined attachments are capped before transmission to prevent oversized model
+requests. If browser storage fills, old tool traces are compacted first while
+user messages, final answers, compaction summaries, and edited-file cards are
+preserved.
 
 Saved assistant blocks are normalized before every model request. This repairs
 older sessions containing provider-only fields such as `parsed_output`, which
 otherwise cause Bedrock's `Extra inputs are not permitted` 400 response. Restart
 the localhost server once after upgrading so existing sessions load through the
 repair path.
+
+## Python coding workflow
+
+The agent has a read-only AST symbol index (`inspect_python_symbols`) and syntax
+checker (`check_python`). These inspect Python without importing application
+modules, skip virtual environments and generated folders, and help the model
+localize a change before reading or editing. Python execution uses the nearest
+project virtual environment, an argument list instead of shell interpolation,
+the selected workspace as its working directory, and bounded output. File and
+session writes use atomic replacement so interruption cannot leave a partially
+written file. **Stop** cancels the active terminal/Python process tree and keeps
+the composer locked until the response worker has actually finished.
 
 ## Safety boundaries
 
@@ -109,3 +125,8 @@ repair path.
 - Terminal commands and file mutations require an in-browser approval.
 - Ask mode exposes read-only tools only.
 - Conversations are stored under `AWS/.data/`, which is ignored by Git.
+
+The file-path sandbox and approval prompts are application safeguards, not an
+operating-system security boundary. **Allow terminal + edits** permits commands
+to run with the current Windows user's privileges. Use a disposable checkout,
+container, VM, or restricted Windows account for untrusted repositories.

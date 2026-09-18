@@ -3,10 +3,21 @@ MCP Tool Executor - Handles execution of all MCP tools
 Includes path sandboxing, dangerous command blocking, and permission prompts.
 """
 
+import ast
+import fnmatch
 import os
 import json
+import platform
+import shlex
+import signal
+import stat
 import subprocess
 import shutil
+import sys
+import tempfile
+import threading
+import time
+import tokenize
 import datetime
 import re
 import html as html_lib
@@ -39,8 +50,21 @@ BLOCKED_COMMAND_PATTERNS = [
 # and is rejected while the executor is in read-only mode.
 READ_ONLY_TOOLS = {
     "read_file", "list_directory", "search_files", "search_in_files",
-    "get_file_info", "analyze_error", "web_search", "fetch_webpage", "read_vba",
+    "get_file_info", "check_python", "inspect_python_symbols", "analyze_error", "web_search",
+    "fetch_webpage", "read_vba",
 }
+
+_SEARCH_IGNORED_DIRS = {
+    ".data", ".git", ".hg", ".svn", ".mypy_cache", ".pytest_cache", ".ruff_cache",
+    ".tox", ".venv", "__pycache__", "build", "dist", "env", "node_modules",
+    "site-packages", "venv",
+}
+_SEARCH_MAX_FILE_BYTES = 2 * 1024 * 1024
+_PROCESS_OUTPUT_CHAR_CAP = 100_000
+
+
+class _ProcessCancelled(RuntimeError):
+    """Internal signal used when the user stops an active tool process."""
 
 # Warn (log) but allow these patterns
 WARNED_COMMAND_PATTERNS = [
@@ -166,6 +190,9 @@ class MCPToolExecutor:
         self._file_change_callback = file_change_callback
         self._auto_approve_commands = False  # Can be toggled by user
         self._auto_approve_files = False      # Can be toggled by user
+        self._process_lock = threading.Lock()
+        self._current_process = None
+        self._cancel_event = threading.Event()
         # Ask mode: when True, every non-read-only tool is rejected before it
         # runs — a hard guarantee on top of the model-side tool filtering.
         self.read_only = False
@@ -183,7 +210,10 @@ class MCPToolExecutor:
         Resolve a path and verify it falls within the sandbox root.
         Raises PermissionError if the path escapes the sandbox.
         """
-        p = Path(path).expanduser().resolve()
+        candidate = Path(path).expanduser()
+        if not candidate.is_absolute() and self._sandbox_root is not None:
+            candidate = self._sandbox_root / candidate
+        p = candidate.resolve()
 
         if self._sandbox_root is not None:
             try:
@@ -194,6 +224,77 @@ class MCPToolExecutor:
                     f"'{self._sandbox_root}'. Change your working directory first."
                 )
         return p
+
+    def _display_path(self, path: Path) -> str:
+        """Return a stable workspace-relative path when possible."""
+        try:
+            if self._sandbox_root is not None:
+                return path.relative_to(self._sandbox_root).as_posix()
+        except ValueError:
+            pass
+        return str(path)
+
+    @staticmethod
+    def _bounded_process_output(value: str) -> str:
+        """Keep command output useful without flooding model/UI memory."""
+        text = str(value or "")
+        if len(text) <= _PROCESS_OUTPUT_CHAR_CAP:
+            return text
+        keep = _PROCESS_OUTPUT_CHAR_CAP // 2
+        omitted = len(text) - (keep * 2)
+        return (
+            text[:keep]
+            + f"\n\n[... {omitted} output characters omitted ...]\n\n"
+            + text[-keep:]
+        )
+
+    @staticmethod
+    def _glob_matches(relative_path: Path, pattern: str) -> bool:
+        normalized = relative_path.as_posix()
+        return (
+            fnmatch.fnmatch(relative_path.name, pattern)
+            or fnmatch.fnmatch(normalized, pattern)
+            or relative_path.match(pattern)
+        )
+
+    @staticmethod
+    def _python_syntax_diagnostic(path: Path) -> tuple[dict | None, int]:
+        """Parse one Python source file without importing or executing it."""
+        try:
+            with tokenize.open(path) as source_file:
+                source = source_file.read()
+            ast.parse(source, filename=str(path))
+            return None, len(source.splitlines())
+        except SyntaxError as exc:
+            return {
+                "file": str(path),
+                "line": int(exc.lineno or 0),
+                "column": int(exc.offset or 0),
+                "error_type": type(exc).__name__,
+                "message": str(exc.msg or exc),
+                "source": (exc.text or "").rstrip(),
+            }, 0
+        except (LookupError, OSError, UnicodeError) as exc:
+            return {
+                "file": str(path),
+                "line": 0,
+                "column": 0,
+                "error_type": type(exc).__name__,
+                "message": str(exc),
+                "source": "",
+            }, 0
+
+    def _python_syntax_note(self, path: Path) -> str:
+        if path.suffix.lower() != ".py":
+            return ""
+        error, _line_count = self._python_syntax_diagnostic(path)
+        if error is None:
+            return "\nPython syntax check: passed."
+        return (
+            "\nPython syntax check: FAILED - "
+            f"{error['error_type']} at {self._display_path(path)}:"
+            f"{error['line']}:{error['column']}: {error['message']}"
+        )
 
     def _check_command_safety(self, command: str) -> tuple[bool, str]:
         """
@@ -221,8 +322,93 @@ class MCPToolExecutor:
 
         return True, ""
 
+    def reset_cancellation(self) -> None:
+        """Prepare the executor for a new user turn."""
+        self._cancel_event.clear()
+
+    @staticmethod
+    def _terminate_process(process) -> None:
+        if process is None or process.poll() is not None:
+            return
+        try:
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    check=False,
+                )
+            else:
+                os.killpg(process.pid, signal.SIGTERM)
+        except Exception:
+            try:
+                process.kill()
+            except Exception:
+                pass
+
+    def cancel_current_process(self) -> None:
+        """Cancel future tools and terminate the active terminal/Python process."""
+        self._cancel_event.set()
+        with self._process_lock:
+            process = self._current_process
+        self._terminate_process(process)
+
+    def _run_cancellable_process(self, command, *, shell: bool, cwd: str,
+                                 timeout_seconds: int, env=None):
+        """Run a subprocess that responds promptly to the chat Stop action."""
+        if self._cancel_event.is_set():
+            raise _ProcessCancelled()
+        popen_args = {
+            "shell": shell,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "errors": "replace",
+            "cwd": cwd,
+            "env": env,
+        }
+        if os.name != "nt":
+            popen_args["start_new_session"] = True
+        process = subprocess.Popen(command, **popen_args)
+        with self._process_lock:
+            self._current_process = process
+        started = time.monotonic()
+        try:
+            while True:
+                if self._cancel_event.is_set():
+                    self._terminate_process(process)
+                    try:
+                        process.communicate(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.communicate()
+                    raise _ProcessCancelled()
+                remaining = timeout_seconds - (time.monotonic() - started)
+                if remaining <= 0:
+                    self._terminate_process(process)
+                    try:
+                        process.communicate(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.communicate()
+                    raise subprocess.TimeoutExpired(command, timeout_seconds)
+                try:
+                    stdout, stderr = process.communicate(timeout=min(0.2, remaining))
+                    return subprocess.CompletedProcess(
+                        command, process.returncode, stdout=stdout, stderr=stderr
+                    )
+                except subprocess.TimeoutExpired:
+                    continue
+        finally:
+            with self._process_lock:
+                if self._current_process is process:
+                    self._current_process = None
+
     def execute(self, tool_name: str, tool_input: dict) -> str:
         """Route tool calls to the correct handler."""
+        if self._cancel_event.is_set():
+            return "Tool execution was cancelled by the user."
         if self.read_only and tool_name not in READ_ONLY_TOOLS:
             self.log(f"🚫 Blocked '{tool_name}' — Ask mode is read-only")
             return (f"Error: '{tool_name}' is disabled in Ask mode (read-only). "
@@ -243,14 +429,18 @@ class MCPToolExecutor:
 
     # Files bigger than this are paginated so a single read can't blow the
     # context window. The model can request more with offset/limit.
-    _READ_DEFAULT_LINES = 2000
+    _READ_DEFAULT_LINES = 400
+    _READ_MAX_LINES = 2000
+    _READ_CHAR_BUDGET = 18_000
 
     def _tool_read_file(self, path: str, offset: int = 1, limit: int = None) -> str:
         """Read a file and return it with 1-based line numbers.
 
         Line numbers let the model reference and edit exact locations. Large
         files are paginated: `offset` is the first line (1-based), `limit` the
-        max number of lines. Binary/Office files (.xlsm, .docx, etc.) should be
+        max number of lines. Each page also has a character budget so it reaches
+        the model intact instead of being middle-truncated. Binary/Office files
+        (.xlsm, .docx, etc.) should be
         read with the dedicated tools instead — this returns a hint for those.
         """
         p = self._check_path_sandbox(path)
@@ -281,17 +471,31 @@ class MCPToolExecutor:
         if limit is None:
             limit = self._READ_DEFAULT_LINES
         try:
-            limit = max(1, int(limit))
+            limit = min(self._READ_MAX_LINES, max(1, int(limit)))
         except (TypeError, ValueError):
             limit = self._READ_DEFAULT_LINES
 
         start = offset - 1
-        end = min(total, start + limit)
-        window = lines[start:end]
-
-        width = len(str(end)) if end else 1
-        numbered = "\n".join(f"{start + i + 1:>{width}}\t{line}"
-                             for i, line in enumerate(window))
+        if start >= total and total:
+            return f"Error: offset {offset} is beyond the end of {p} ({total} lines)."
+        requested_end = min(total, start + limit)
+        width = len(str(requested_end)) if requested_end else 1
+        rendered_lines = []
+        rendered_chars = 0
+        line_truncated = False
+        for index in range(start, requested_end):
+            rendered = f"{index + 1:>{width}}\t{lines[index]}"
+            if rendered_lines and rendered_chars + len(rendered) + 1 > self._READ_CHAR_BUDGET:
+                break
+            if not rendered_lines and len(rendered) > self._READ_CHAR_BUDGET:
+                rendered = rendered[:self._READ_CHAR_BUDGET] + " ... [line truncated]"
+                line_truncated = True
+            rendered_lines.append(rendered)
+            rendered_chars += len(rendered) + 1
+            if line_truncated:
+                break
+        end = start + len(rendered_lines)
+        numbered = "\n".join(rendered_lines)
 
         self.log(f"📖 Read file: {p} (lines {start + 1}-{end} of {total})")
 
@@ -318,6 +522,34 @@ class MCPToolExecutor:
         except Exception as exc:
             self.log(f"Could not report file change for {path}: {exc}")
 
+    @staticmethod
+    def _atomic_write_bytes(path: Path, data: bytes) -> None:
+        """Replace a file atomically so an interrupted write cannot truncate it."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        previous_mode = None
+        if path.exists():
+            try:
+                previous_mode = stat.S_IMODE(path.stat().st_mode)
+            except OSError:
+                previous_mode = None
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+        )
+        temporary = Path(temporary_name)
+        try:
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if previous_mode is not None:
+                os.chmod(temporary, previous_mode)
+            os.replace(temporary, path)
+        finally:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+
     def _tool_write_file(self, path: str, content: str) -> str:
         p = self._check_path_sandbox(path)
         try:
@@ -334,12 +566,14 @@ class MCPToolExecutor:
                 self.log(f"⛔ File {action.lower()} rejected by user: {p}")
                 return f"The user rejected the request to {action.lower()} {p}."
 
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(content, encoding="utf-8")
+            self._atomic_write_bytes(p, content.encode("utf-8"))
             self._notify_file_change(p, old, content, action)
             verb = "Overwrote" if existed else "Created"
             self.log(f"✍️ {verb} file: {p} ({len(content)} chars)")
-            return f"Successfully wrote {len(content)} characters to {p}"
+            return (
+                f"Successfully wrote {len(content)} characters to {p}"
+                + self._python_syntax_note(p)
+            )
         except Exception as e:
             return f"Error writing file: {e}"
 
@@ -442,17 +676,19 @@ class MCPToolExecutor:
             return f"The user rejected the request to edit {p}."
 
         try:
-            # Write bytes so the line endings we chose are preserved exactly —
-            # write_text() would re-translate \n to the OS default (\r\n on
-            # Windows) and corrupt the endings.
-            p.write_bytes(out_new.encode("utf-8"))
+            # Write bytes atomically so the chosen line endings are preserved
+            # and an interrupted write cannot leave a partially written file.
+            self._atomic_write_bytes(p, out_new.encode("utf-8"))
         except Exception as e:
             return f"Error writing file: {e}"
 
         self._notify_file_change(p, original, out_new, "Edit")
 
         self.log(f"✏️ Edited file: {p} ({matched_via}, {n} replacement(s))")
-        return f"Successfully edited {p} — {n} replacement(s) [{matched_via} match]."
+        return (
+            f"Successfully edited {p} — {n} replacement(s) [{matched_via} match]."
+            + self._python_syntax_note(p)
+        )
 
     # ─── Directory Tools ─────────────────────────────────────
 
@@ -483,6 +719,13 @@ class MCPToolExecutor:
     def _tool_create_directory(self, path: str) -> str:
         p = self._check_path_sandbox(path)
         try:
+            if p.exists():
+                if p.is_dir():
+                    return f"Directory already exists: {p}"
+                return f"Error: A file already exists at {p}"
+            if not self._request_file_change(p, "", "[directory]", "Create directory"):
+                self.log(f"⛔ Directory creation rejected by user: {p}")
+                return f"The user rejected the request to create directory {p}."
             p.mkdir(parents=True, exist_ok=True)
             self.log(f"📁 Created directory: {p}")
             return f"Successfully created directory: {p}"
@@ -496,14 +739,27 @@ class MCPToolExecutor:
         try:
             if p.is_file():
                 try:
-                    old = p.read_text(encoding="utf-8", errors="replace")
+                    if p.stat().st_size <= _SEARCH_MAX_FILE_BYTES:
+                        old = p.read_text(encoding="utf-8", errors="replace")
+                    else:
+                        old = f"[File contents omitted: {p.stat().st_size} bytes]"
                 except Exception:
                     old = ""
+                if not self._request_file_change(p, old, "", "Delete file"):
+                    self.log(f"⛔ File deletion rejected by user: {p}")
+                    return f"The user rejected the request to delete {p}."
                 p.unlink()
                 self._notify_file_change(p, old, "", "Delete")
                 self.log(f"🗑️ Deleted file: {p}")
                 return f"Successfully deleted file: {p}"
             elif p.is_dir():
+                entries = sorted(child.name for child in p.iterdir())
+                preview = "[directory]\n" + "\n".join(entries[:100])
+                if len(entries) > 100:
+                    preview += f"\n... and {len(entries) - 100} more entries"
+                if not self._request_file_change(p, preview, "", "Delete directory"):
+                    self.log(f"⛔ Directory deletion rejected by user: {p}")
+                    return f"The user rejected the request to delete directory {p}."
                 shutil.rmtree(p)
                 self.log(f"🗑️ Deleted directory: {p}")
                 return f"Successfully deleted directory: {p}"
@@ -517,7 +773,17 @@ class MCPToolExecutor:
         dst = self._check_path_sandbox(destination)
         if not src.exists():
             return f"Error: Source not found: {src}"
+        if src == dst:
+            return f"No changes made: source and destination are both {src}."
         try:
+            if not self._request_file_change(
+                src,
+                f"Path: {src}",
+                f"Path: {dst}",
+                "Move or rename",
+            ):
+                self.log(f"⛔ Move rejected by user: {src} → {dst}")
+                return f"The user rejected the request to move {src} to {dst}."
             shutil.move(str(src), str(dst))
             self.log(f"📦 Moved: {src} → {dst}")
             return f"Successfully moved {src} to {dst}"
@@ -559,22 +825,22 @@ class MCPToolExecutor:
 
         self.log(f"💻 Running command: {command}")
         try:
-            result = subprocess.run(
+            result = self._run_cancellable_process(
                 command,
                 shell=True,
-                capture_output=True,
-                text=True,
-                timeout=timeout_seconds,
-                cwd=cwd
+                cwd=cwd,
+                timeout_seconds=timeout_seconds,
             )
             output = ""
             if result.stdout:
-                output += f"STDOUT:\n{result.stdout}\n"
+                output += f"STDOUT:\n{self._bounded_process_output(result.stdout)}\n"
             if result.stderr:
-                output += f"STDERR:\n{result.stderr}\n"
+                output += f"STDERR:\n{self._bounded_process_output(result.stderr)}\n"
             output += f"EXIT CODE: {result.returncode}"
             self.log(f"  ↳ Exit code: {result.returncode}")
             return output if output.strip() else "Command completed with no output."
+        except _ProcessCancelled:
+            return "Tool execution was cancelled by the user."
         except subprocess.TimeoutExpired:
             return (f"Error: Command timed out after {timeout_seconds} seconds. "
                     f"For long installs/builds, retry with a larger timeout_seconds (max 600).")
@@ -622,19 +888,45 @@ class MCPToolExecutor:
 
     # ─── Search Tools ────────────────────────────────────────
 
+    @staticmethod
+    def _walk_project(root: Path):
+        """Walk source files deterministically while skipping generated trees."""
+        for current, directories, files in os.walk(root):
+            directories[:] = sorted(
+                directory
+                for directory in directories
+                if directory not in _SEARCH_IGNORED_DIRS
+            )
+            yield Path(current), directories, sorted(files)
+
     def _tool_search_files(self, directory: str, pattern: str) -> str:
         p = self._check_path_sandbox(directory)
         if not p.exists():
             return f"Error: Directory not found: {p}"
+        if not p.is_dir():
+            return f"Error: Search path is not a directory: {p}"
         try:
-            matches = list(p.rglob(pattern))
+            matches = []
+            truncated = False
+            for current, directories, files in self._walk_project(p):
+                for name in [*directories, *files]:
+                    candidate = current / name
+                    relative = candidate.relative_to(p)
+                    if self._glob_matches(relative, pattern):
+                        suffix = "/" if candidate.is_dir() else ""
+                        matches.append(relative.as_posix() + suffix)
+                        if len(matches) >= 100:
+                            truncated = True
+                            break
+                if truncated:
+                    break
             self.log(f"🔍 Searched for '{pattern}' in {p}: {len(matches)} results")
             if not matches:
                 return f"No files matching '{pattern}' found in {p}"
-            lines = [str(m.relative_to(p)) for m in matches[:100]]
-            result = f"Found {len(matches)} matches:\n" + "\n".join(lines)
-            if len(matches) > 100:
-                result += f"\n... and {len(matches) - 100} more."
+            qualifier = "at least " if truncated else ""
+            result = f"Found {qualifier}{len(matches)} matches:\n" + "\n".join(matches)
+            if truncated:
+                result += "\n... results capped at 100. Narrow the directory or pattern for more."
             return result
         except Exception as e:
             return f"Error searching files: {e}"
@@ -643,6 +935,8 @@ class MCPToolExecutor:
         p = self._check_path_sandbox(directory)
         if not p.exists():
             return f"Error: Directory not found: {p}"
+        if not p.is_dir():
+            return f"Error: Search path is not a directory: {p}"
         try:
             # The tool is documented as accepting a regex; honor that. If the
             # query isn't a valid regex, fall back to a literal substring match
@@ -655,23 +949,49 @@ class MCPToolExecutor:
                 matcher = lambda line: q in line.lower()
 
             results = []
-            for fpath in p.rglob(file_pattern):
-                if not fpath.is_file():
-                    continue
-                try:
-                    text = fpath.read_text(encoding="utf-8", errors="ignore")
-                    for i, line in enumerate(text.splitlines(), 1):
-                        if matcher(line):
-                            results.append(f"  {fpath.relative_to(p)}:{i}: {line.strip()}")
-                except (OSError, UnicodeDecodeError) as e:
-                    # Skip files that can't be read, but don't swallow all exceptions
-                    continue
+            files_scanned = 0
+            skipped_large = 0
+            for current, _directories, files in self._walk_project(p):
+                for name in files:
+                    fpath = current / name
+                    relative = fpath.relative_to(p)
+                    if not self._glob_matches(relative, file_pattern):
+                        continue
+                    try:
+                        if fpath.stat().st_size > _SEARCH_MAX_FILE_BYTES:
+                            skipped_large += 1
+                            continue
+                    except OSError:
+                        continue
+                    files_scanned += 1
+                    try:
+                        text = fpath.read_text(encoding="utf-8", errors="ignore")
+                        for i, line in enumerate(text.splitlines(), 1):
+                            if matcher(line):
+                                results.append(f"  {relative.as_posix()}:{i}: {line.strip()}")
+                                if len(results) >= 100:
+                                    break
+                    except (OSError, UnicodeDecodeError):
+                        continue
+                    if len(results) >= 100:
+                        break
                 if len(results) >= 100:
                     break
             self.log(f"🔎 Searched for '{query}' in {p}: {len(results)} matches")
             if not results:
-                return f"No matches for '{query}' in {p}"
-            return f"Found {len(results)} matches:\n" + "\n".join(results[:100])
+                return (
+                    f"No matches for '{query}' in {p} "
+                    f"({files_scanned} files scanned, {skipped_large} large files skipped)."
+                )
+            suffix = (
+                "\n... results capped at 100; narrow the query for more."
+                if len(results) >= 100 else ""
+            )
+            return (
+                f"Found {len(results)} matches in {files_scanned} files:\n"
+                + "\n".join(results)
+                + suffix
+            )
         except Exception as e:
             return f"Error searching in files: {e}"
 
@@ -699,52 +1019,265 @@ class MCPToolExecutor:
 
     # ─── Python Runner with Auto-Fix Support ─────────────────
 
-    def _tool_run_python_and_fix(self, script_path: str, args: str = "", auto_fix: bool = True) -> str:
-        """Run a Python script and return structured error info if it fails."""
+    def _tool_check_python(self, path: str, recursive: bool = True,
+                           max_files: int = 200) -> str:
+        """Syntax-check Python source with AST parsing; never import or execute it."""
+        target = self._check_path_sandbox(path)
+        if not target.exists():
+            return f"Error: Path not found: {target}"
+        try:
+            max_files = min(500, max(1, int(max_files)))
+        except (TypeError, ValueError):
+            max_files = 200
+
+        if target.is_file():
+            if target.suffix.lower() != ".py":
+                return f"Error: Not a Python file: {target}"
+            candidates = [target]
+            truncated = False
+        else:
+            candidates = []
+            truncated = False
+            for current, directories, files in self._walk_project(target):
+                if not recursive:
+                    directories[:] = []
+                for name in files:
+                    if name.lower().endswith(".py"):
+                        candidates.append(current / name)
+                        if len(candidates) >= max_files:
+                            truncated = True
+                            break
+                if truncated:
+                    break
+
+        started = time.monotonic()
+        errors = []
+        total_lines = 0
+        for candidate in candidates:
+            error, line_count = self._python_syntax_diagnostic(candidate)
+            total_lines += line_count
+            if error is not None:
+                error["file"] = self._display_path(candidate)
+                errors.append(error)
+        duration_ms = int((time.monotonic() - started) * 1000)
+        result = {
+            "ok": not errors,
+            "python": platform.python_version(),
+            "checked_files": len(candidates),
+            "checked_lines": total_lines,
+            "duration_ms": duration_ms,
+            "truncated": truncated,
+            "errors": errors,
+        }
+        self.log(
+            f"Python syntax check: {len(candidates)} files, "
+            f"{len(errors)} errors, {duration_ms} ms"
+        )
+        return json.dumps(result, indent=2, ensure_ascii=False)
+
+    def _tool_inspect_python_symbols(self, path: str, query: str = "",
+                                     max_results: int = 100) -> str:
+        """Build a compact AST symbol index without importing project modules."""
+        target = self._check_path_sandbox(path)
+        if not target.exists():
+            return f"Error: Path not found: {target}"
+        try:
+            max_results = min(300, max(1, int(max_results)))
+        except (TypeError, ValueError):
+            max_results = 100
+        if target.is_file():
+            if target.suffix.lower() != ".py":
+                return f"Error: Not a Python file: {target}"
+            candidates = [target]
+        else:
+            candidates = []
+            for current, _directories, files in self._walk_project(target):
+                candidates.extend(current / name for name in files if name.lower().endswith(".py"))
+                if len(candidates) >= 500:
+                    candidates = candidates[:500]
+                    break
+
+        wanted = str(query or "").casefold().strip()
+        symbols = []
+        parse_errors = []
+
+        class SymbolVisitor(ast.NodeVisitor):
+            def __init__(self, file_name: str):
+                self.file_name = file_name
+                self.parents = []
+
+            def record(self, node, kind: str, signature: str = ""):
+                qualified = ".".join([*self.parents, node.name])
+                haystack = f"{self.file_name} {kind} {qualified} {signature}".casefold()
+                if wanted and wanted not in haystack:
+                    return
+                docstring = ast.get_docstring(node, clean=True) or ""
+                symbols.append({
+                    "file": self.file_name,
+                    "line": int(getattr(node, "lineno", 0) or 0),
+                    "end_line": int(getattr(node, "end_lineno", 0) or 0),
+                    "kind": kind,
+                    "name": qualified,
+                    "signature": signature,
+                    "summary": docstring.splitlines()[0][:240] if docstring else "",
+                })
+
+            def visit_ClassDef(self, node):
+                bases = ", ".join(ast.unparse(base) for base in node.bases)
+                self.record(node, "class", f"({bases})" if bases else "")
+                self.parents.append(node.name)
+                self.generic_visit(node)
+                self.parents.pop()
+
+            def visit_FunctionDef(self, node):
+                self.record(node, "function", f"({ast.unparse(node.args)})")
+                self.parents.append(node.name)
+                self.generic_visit(node)
+                self.parents.pop()
+
+            def visit_AsyncFunctionDef(self, node):
+                self.record(node, "async function", f"({ast.unparse(node.args)})")
+                self.parents.append(node.name)
+                self.generic_visit(node)
+                self.parents.pop()
+
+        files_scanned = 0
+        truncated = False
+        for candidate_index, candidate in enumerate(candidates):
+            files_scanned += 1
+            try:
+                with tokenize.open(candidate) as source_file:
+                    tree = ast.parse(source_file.read(), filename=str(candidate))
+                SymbolVisitor(self._display_path(candidate)).visit(tree)
+            except (SyntaxError, LookupError, OSError, UnicodeError) as exc:
+                parse_errors.append({
+                    "file": self._display_path(candidate),
+                    "line": int(getattr(exc, "lineno", 0) or 0),
+                    "message": str(exc),
+                })
+            if len(symbols) >= max_results:
+                truncated = len(symbols) > max_results or candidate_index < len(candidates) - 1
+                break
+
+        symbols.sort(key=lambda item: (item["file"].casefold(), item["line"], item["name"]))
+        result = {
+            "query": query,
+            "files_scanned": files_scanned,
+            "symbols": symbols[:max_results],
+            "parse_errors": parse_errors[:20],
+            "truncated": truncated,
+        }
+        self.log(
+            f"Python symbol inspection: {files_scanned} files, "
+            f"{len(result['symbols'])} matching symbols"
+        )
+        return json.dumps(result, indent=2, ensure_ascii=False)
+
+    def _project_python_interpreter(self, anchor: Path) -> Path:
+        """Prefer the nearest project virtual environment, then this host Python."""
+        workspace = self._sandbox_root
+        current = anchor if anchor.is_dir() else anchor.parent
+        bases = []
+        while True:
+            bases.append(current)
+            if workspace is None or current == workspace or workspace not in current.parents:
+                break
+            current = current.parent
+        for base in bases:
+            for environment in (".venv", "venv", "env"):
+                relative = Path(environment) / (
+                    "Scripts/python.exe" if os.name == "nt" else "bin/python"
+                )
+                candidate = base / relative
+                if candidate.is_file() and (os.name == "nt" or os.access(candidate, os.X_OK)):
+                    return candidate
+        return Path(sys.executable)
+
+    @staticmethod
+    def _python_arguments(args) -> list[str]:
+        if args is None or args == "":
+            return []
+        if isinstance(args, list):
+            return [str(value) for value in args]
+        values = shlex.split(str(args), posix=os.name != "nt")
+        if os.name == "nt":
+            values = [
+                value[1:-1]
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}
+                else value
+                for value in values
+            ]
+        return values
+
+    def _tool_run_python_and_fix(self, script_path: str, args="", auto_fix: bool = True,
+                                 working_directory: str = None,
+                                 timeout_seconds: int = 120) -> str:
+        """Run a Python script safely and return structured error info if it fails."""
         p = self._check_path_sandbox(script_path)
         if not p.exists():
             return f"Error: Script not found: {p}"
-        if not p.suffix == ".py":
+        if not p.is_file() or p.suffix.lower() != ".py":
             return f"Error: Not a Python file: {p}"
 
-        cmd = f"python \"{p}\""
-        if args:
-            cmd += f" {args}"
+        if working_directory:
+            cwd_path = self._check_path_sandbox(working_directory)
+            if not cwd_path.is_dir():
+                return f"Error: Working directory not found: {cwd_path}"
+        else:
+            cwd_path = self._sandbox_root or p.parent
+        try:
+            timeout_seconds = min(max(10, int(timeout_seconds)), 600)
+            command = [
+                str(self._project_python_interpreter(p)),
+                str(p),
+                *self._python_arguments(args),
+            ]
+        except (TypeError, ValueError) as exc:
+            return f"Error: Invalid Python arguments or timeout: {exc}"
+        command_text = subprocess.list2cmdline(command)
 
         # Same permission gate as run_terminal_command — running a script is
         # executing code, so it must not silently bypass user approval.
         if not self._auto_approve_commands and self._permission_callback:
-            approved = self._permission_callback(cmd, f"Run Python script {p.name}")
+            approved = self._permission_callback(command_text, f"Run Python script {p.name}")
             if not approved:
-                self.log(f"⛔ Script run rejected by user: {cmd}")
+                self.log(f"⛔ Script run rejected by user: {command_text}")
                 return "Command was rejected by user. The user chose not to run this script."
 
-        self.log(f"🐍 Running Python: {cmd}")
+        self.log(f"🐍 Running Python: {command_text}")
         try:
-            result = subprocess.run(
-                cmd,
-                shell=True,
-                capture_output=True,
-                text=True,
-                timeout=120,
-                cwd=str(p.parent)
+            started = time.monotonic()
+            environment = os.environ.copy()
+            environment.setdefault("PYTHONUTF8", "1")
+            environment.setdefault("PYTHONUNBUFFERED", "1")
+            result = self._run_cancellable_process(
+                command,
+                shell=False,
+                cwd=str(cwd_path),
+                timeout_seconds=timeout_seconds,
+                env=environment,
             )
+            duration_ms = int((time.monotonic() - started) * 1000)
 
-            output = ""
+            output = (
+                f"COMMAND: {command_text}\n"
+                f"WORKING DIRECTORY: {cwd_path}\n"
+                f"DURATION: {duration_ms} ms\n"
+            )
             if result.stdout:
-                output += f"STDOUT:\n{result.stdout}\n"
+                output += f"STDOUT:\n{self._bounded_process_output(result.stdout)}\n"
             
-            if result.returncode != 0 and result.stderr:
+            if result.returncode != 0 and result.stderr and auto_fix:
                 # Parse the error for structured output
                 error_info = self._parse_python_error(result.stderr)
-                output += f"STDERR:\n{result.stderr}\n"
+                output += f"STDERR:\n{self._bounded_process_output(result.stderr)}\n"
                 output += f"\n--- ERROR ANALYSIS ---\n"
                 output += json.dumps(error_info, indent=2)
                 output += f"\n\nTo fix this error, read the file '{error_info.get('file', 'unknown')}' "
                 output += f"around line {error_info.get('line', 'unknown')} and correct the issue."
                 self.log(f"  ❌ Error in {error_info.get('file', 'unknown')}:{error_info.get('line', '?')}")
             elif result.stderr:
-                output += f"STDERR:\n{result.stderr}\n"
+                output += f"STDERR:\n{self._bounded_process_output(result.stderr)}\n"
             
             output += f"\nEXIT CODE: {result.returncode}"
             
@@ -753,8 +1286,10 @@ class MCPToolExecutor:
             
             return output if output.strip() else "Script completed with no output."
             
+        except _ProcessCancelled:
+            return "Tool execution was cancelled by the user."
         except subprocess.TimeoutExpired:
-            return "Error: Script timed out after 120 seconds."
+            return f"Error: Script timed out after {timeout_seconds} seconds."
         except Exception as e:
             return f"Error running script: {e}"
 

@@ -1,4 +1,6 @@
 import json
+import re
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -7,7 +9,7 @@ from uuid import uuid4
 import httpx
 import pytest
 
-from AWS.backend.agent_core import AgentCore
+from AWS.backend.agent_core import AgentCore, SYSTEM_PROMPT, build_environment_block
 from AWS.backend.bedrock_converse import BedrockConverseClient
 from AWS.backend.config import BedrockCredentials, create_bedrock_client
 from AWS.backend.credential_store import SecureCredentialStore
@@ -141,6 +143,63 @@ def test_context_stats_are_exposed_without_a_provider_tokenizer():
     assert AgentCore._AUTO_COMPACT_CHAR_BUDGET == AgentCore._HISTORY_CHAR_BUDGET
 
 
+def test_image_base64_is_not_miscounted_as_language_context():
+    agent = AgentCore(client=MagicMock(), tool_executor=MagicMock(), mcp_tools=[])
+    agent.messages = [{
+        "role": "user",
+        "content": [{
+            "type": "image",
+            "source": {"type": "base64", "media_type": "image/png", "data": "a" * 1_000_000},
+        }],
+    }]
+
+    stats = agent.context_stats()
+
+    assert stats["estimatedTokens"] == 2_000
+    assert stats["percent"] < 100
+
+
+def test_automatic_compaction_never_discards_the_only_unanswered_turn():
+    agent = AgentCore(client=MagicMock(), tool_executor=MagicMock(), mcp_tools=[])
+    agent.messages = [{
+        "role": "user",
+        "content": [{"type": "text", "text": "new request"}],
+    }]
+
+    source, recent = agent._split_for_compaction(force=False)
+
+    assert source == []
+    assert recent == agent.messages
+
+
+def test_temperature_deprecation_retries_without_sampling_for_any_provider():
+    response = SimpleNamespace(
+        content=[SimpleNamespace(type="text", text="Done")],
+        stop_reason="end_turn",
+        usage=SimpleNamespace(input_tokens=4, output_tokens=1),
+    )
+    agent = AgentCore(client=MagicMock(), tool_executor=MagicMock(), mcp_tools=[])
+    agent.messages = [{"role": "user", "content": [{"type": "text", "text": "Fix it"}]}]
+    agent.is_processing = True
+    requests = []
+
+    def create_message(request):
+        requests.append(dict(request))
+        if len(requests) == 1:
+            raise RuntimeError("`temperature` is deprecated for this model.")
+        return response
+
+    with patch.object(agent, "_create_message", side_effect=create_message) as create:
+        agent._process_loop(
+            "future-provider.model", 1000, 0.2,
+            MagicMock(), MagicMock(), MagicMock(), MagicMock(),
+        )
+
+    assert create.call_count == 2
+    assert requests[0]["temperature"] == 0.2
+    assert "temperature" not in requests[1]
+
+
 def test_agent_automatically_compacts_before_crossing_context_guard():
     class TextBlock:
         type = "text"
@@ -167,6 +226,7 @@ def test_agent_automatically_compacts_before_crossing_context_guard():
     ]
     agent = AgentCore(client=client, tool_executor=MagicMock(), mcp_tools=[])
     agent._AUTO_COMPACT_CHAR_BUDGET = 1
+    agent._COMPACT_KEEP_CHAR_BUDGET = 1
     agent.messages = [
         {"role": "user", "content": [{"type": "text", "text": "Old context"}]},
         {"role": "assistant", "content": [{"type": "text", "text": "Old response"}]},
@@ -281,6 +341,32 @@ def test_history_sanitizer_supports_lightweight_converse_blocks():
     clean = AgentCore._sanitize_content_block(ConverseStyleBlock())
 
     assert clean == {"type": "text", "text": "Bedrock Converse response"}
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        "Error: file not found",
+        "STDERR:\nfailed\nEXIT CODE: 1",
+        'Successfully wrote file\nPython syntax check: FAILED - SyntaxError',
+        '{"ok": false, "errors": [{"message": "invalid syntax"}]}',
+    ],
+)
+def test_tool_failures_are_explicitly_classified_for_the_model(result):
+    assert AgentCore._tool_result_failed(result) is True
+
+
+def test_bedrock_converse_preserves_tool_error_status():
+    converted = BedrockConverseClient._content_block(
+        {
+            "type": "tool_result",
+            "tool_use_id": "tool-1",
+            "content": "Syntax check failed",
+            "is_error": True,
+        }
+    )
+
+    assert converted["toolResult"]["status"] == "error"
 
 
 def test_loading_an_affected_saved_session_repairs_parsed_output():
@@ -414,6 +500,16 @@ def test_attachment_limits_and_types_are_validated():
     ]
     with pytest.raises(ValueError, match="Unsupported attachment kind"):
         _validated_attachments([{"kind": "executable", "name": "bad.exe"}])
+    with pytest.raises(ValueError, match="valid base64"):
+        _validated_attachments([
+            {"kind": "image", "name": "bad.png", "media_type": "image/png", "data": "%%%"}
+        ])
+    with patch("AWS.web_server.MAX_TOTAL_ATTACHMENT_CHARS", 5):
+        with pytest.raises(ValueError, match="combined attachments"):
+            _validated_attachments([
+                {"kind": "text", "name": "one.txt", "text": "123"},
+                {"kind": "text", "name": "two.txt", "text": "456"},
+            ])
 
 
 def test_text_and_image_attachments_reach_model_context():
@@ -463,12 +559,12 @@ def test_file_tools_report_successful_text_changes():
             ),
         )
 
-        assert executor.execute("write_file", {"path": str(target), "content": "one\ntwo\n"}).startswith("Successfully")
+        assert executor.execute("write_file", {"path": str(target.resolve()), "content": "one\ntwo\n"}).startswith("Successfully")
         assert executor.execute(
             "edit_file",
-            {"path": str(target), "old_text": "two", "new_text": "changed\nthree"},
+            {"path": str(target.resolve()), "old_text": "two", "new_text": "changed\nthree"},
         ).startswith("Successfully")
-        assert executor.execute("delete_path", {"path": str(target)}).startswith("Successfully")
+        assert executor.execute("delete_path", {"path": str(target.resolve())}).startswith("Successfully")
 
         assert [change[3] for change in changes] == ["Create", "Edit", "Delete"]
         assert changes[0][1:] == ("", "one\ntwo\n", "Create")
@@ -505,6 +601,297 @@ def test_turn_file_change_event_uses_net_diff_from_first_edit():
     }
 
 
+def test_python_checker_is_read_only_relative_and_skips_virtualenvs():
+    sandbox = Path("AWS/.data") / f"python-check-test-{uuid4().hex}"
+    environment = sandbox / ".venv"
+    sandbox.mkdir(parents=True)
+    environment.mkdir()
+    good = sandbox / "good.py"
+    bad = sandbox / "bad.py"
+    ignored = environment / "ignored.py"
+    marker = sandbox / "must-not-exist.txt"
+    good.write_text(
+        f"from pathlib import Path\nPath({str(marker)!r}).write_text('executed')\n",
+        encoding="utf-8",
+    )
+    bad.write_text("def broken(:\n    pass\n", encoding="utf-8")
+    ignored.write_text("def ignored(:\n", encoding="utf-8")
+    try:
+        executor = MCPToolExecutor(sandbox_root=str(sandbox))
+        result = json.loads(executor.execute("check_python", {"path": "."}))
+
+        assert result["ok"] is False
+        assert result["checked_files"] == 2
+        assert len(result["errors"]) == 1
+        assert result["errors"][0]["file"] == "bad.py"
+        assert not marker.exists()
+    finally:
+        marker.unlink(missing_ok=True)
+        good.unlink(missing_ok=True)
+        bad.unlink(missing_ok=True)
+        ignored.unlink(missing_ok=True)
+        environment.rmdir()
+        sandbox.rmdir()
+
+
+def test_python_write_reports_syntax_failure_immediately():
+    sandbox = Path("AWS/.data") / f"python-write-test-{uuid4().hex}"
+    sandbox.mkdir(parents=True)
+    target = sandbox / "broken.py"
+    try:
+        executor = MCPToolExecutor(sandbox_root=str(sandbox))
+        result = executor.execute(
+            "write_file",
+            {"path": "broken.py", "content": "def broken(:\n    pass\n"},
+        )
+
+        assert "Successfully wrote" in result
+        assert "Python syntax check: FAILED" in result
+        assert "SyntaxError" in result
+    finally:
+        target.unlink(missing_ok=True)
+        sandbox.rmdir()
+
+
+def test_python_runner_uses_argument_list_workspace_and_project_interpreter():
+    sandbox = Path("AWS/.data") / f"python-run-test-{uuid4().hex}"
+    interpreter = sandbox / ".venv" / ("Scripts/python.exe" if __import__("os").name == "nt" else "bin/python")
+    script = sandbox / "runner.py"
+    interpreter.parent.mkdir(parents=True)
+    interpreter.write_text("", encoding="utf-8")
+    script.write_text("print('ok')\n", encoding="utf-8")
+    try:
+        executor = MCPToolExecutor(sandbox_root=str(sandbox))
+        completed = SimpleNamespace(stdout="ok\n", stderr="", returncode=0)
+        with patch.object(executor, "_run_cancellable_process", return_value=completed) as run:
+            result = executor.execute(
+                "run_python_and_fix",
+                {"script_path": "runner.py", "args": '--name "Jane Doe"'},
+            )
+
+        command = run.call_args.args[0]
+        assert command[0] == str(interpreter.resolve())
+        assert command[-2:] == ["--name", "Jane Doe"]
+        assert run.call_args.kwargs["shell"] is False
+        assert Path(run.call_args.kwargs["cwd"]) == sandbox.resolve()
+        assert "EXIT CODE: 0" in result
+    finally:
+        script.unlink(missing_ok=True)
+        interpreter.unlink(missing_ok=True)
+        interpreter.parent.rmdir()
+        interpreter.parent.parent.rmdir()
+        sandbox.rmdir()
+
+
+def test_python_symbol_index_finds_qualified_symbols_without_importing():
+    sandbox = Path("AWS/.data") / f"symbol-index-test-{uuid4().hex}"
+    source = sandbox / "service.py"
+    ignored = sandbox / ".venv" / "ignored.py"
+    ignored.parent.mkdir(parents=True)
+    source.write_text(
+        'class MailService:\n'
+        '    """Handles mail."""\n'
+        '    async def extract(self, message_id: str) -> dict:\n'
+        '        return {}\n',
+        encoding="utf-8",
+    )
+    ignored.write_text("def extract():\n    pass\n", encoding="utf-8")
+    try:
+        executor = MCPToolExecutor(sandbox_root=str(sandbox))
+        result = json.loads(executor.execute(
+            "inspect_python_symbols", {"path": ".", "query": "extract"}
+        ))
+
+        assert result["parse_errors"] == []
+        assert result["files_scanned"] == 1
+        assert [item["name"] for item in result["symbols"]] == ["MailService.extract"]
+        assert result["symbols"][0]["kind"] == "async function"
+        assert "message_id: str" in result["symbols"][0]["signature"]
+    finally:
+        source.unlink(missing_ok=True)
+        ignored.unlink(missing_ok=True)
+        ignored.parent.rmdir()
+        sandbox.rmdir()
+
+
+def test_create_delete_and_move_all_require_file_approval():
+    sandbox = Path("AWS/.data") / f"file-approval-test-{uuid4().hex}"
+    source = sandbox / "source.py"
+    sandbox.mkdir(parents=True)
+    source.write_text("original\n", encoding="utf-8")
+    try:
+        requests = []
+        executor = MCPToolExecutor(
+            sandbox_root=str(sandbox),
+            file_permission_callback=lambda *args: requests.append(args) or False,
+        )
+
+        create_result = executor.execute("create_directory", {"path": "new-folder"})
+        delete_result = executor.execute("delete_path", {"path": "source.py"})
+        move_result = executor.execute(
+            "move_path", {"source": "source.py", "destination": "moved.py"}
+        )
+
+        assert "rejected" in create_result.lower()
+        assert "rejected" in delete_result.lower()
+        assert "rejected" in move_result.lower()
+        assert not (sandbox / "new-folder").exists()
+        assert source.read_text(encoding="utf-8") == "original\n"
+        assert not (sandbox / "moved.py").exists()
+        assert [request[3] for request in requests] == [
+            "Create directory", "Delete file", "Move or rename"
+        ]
+    finally:
+        source.unlink(missing_ok=True)
+        sandbox.rmdir()
+
+
+def test_atomic_write_does_not_truncate_original_on_replace_failure():
+    sandbox = Path("AWS/.data") / f"atomic-write-test-{uuid4().hex}"
+    target = sandbox / "important.py"
+    sandbox.mkdir(parents=True)
+    target.write_text("original\n", encoding="utf-8")
+    try:
+        executor = MCPToolExecutor(sandbox_root=str(sandbox))
+        with patch("AWS.backend.tool_executor.os.replace", side_effect=OSError("disk error")):
+            result = executor.execute(
+                "write_file", {"path": "important.py", "content": "replacement\n"}
+            )
+
+        assert "disk error" in result
+        assert target.read_text(encoding="utf-8") == "original\n"
+        assert list(sandbox.glob(".important.py.*.tmp")) == []
+    finally:
+        target.unlink(missing_ok=True)
+        sandbox.rmdir()
+
+
+def test_session_save_does_not_truncate_history_on_replace_failure():
+    sandbox = Path("AWS/.data") / f"atomic-session-test-{uuid4().hex}"
+    target = sandbox / "chat.json"
+    sandbox.mkdir(parents=True)
+    target.write_text('[{"role":"user","content":"original"}]', encoding="utf-8")
+    try:
+        agent = AgentCore(client=MagicMock(), tool_executor=MagicMock(), mcp_tools=[])
+        agent.set_session_file(str(target))
+        agent.messages = [{"role": "user", "content": "replacement"}]
+        with patch("AWS.backend.agent_core.os.replace", side_effect=OSError("disk error")):
+            agent.save_session()
+
+        assert json.loads(target.read_text(encoding="utf-8"))[0]["content"] == "original"
+        assert list(sandbox.glob(".chat-*.tmp")) == []
+    finally:
+        target.unlink(missing_ok=True)
+        sandbox.rmdir()
+
+
+def test_process_output_is_bounded_but_keeps_head_and_tail():
+    oversized = "HEAD" + ("x" * 120_000) + "TAIL"
+    output = MCPToolExecutor._bounded_process_output(oversized)
+
+    assert output.startswith("HEAD")
+    assert output.endswith("TAIL")
+    assert "output characters omitted" in output
+    assert len(output) < len(oversized)
+
+
+def test_stop_keeps_agent_busy_until_worker_has_really_finished():
+    executor = MagicMock()
+    agent = AgentCore(client=MagicMock(), tool_executor=executor, mcp_tools=[])
+    started = threading.Event()
+    release = threading.Event()
+    completed = threading.Event()
+
+    def controlled_loop(*_args, **_kwargs):
+        started.set()
+        assert release.wait(2)
+
+    with patch.object(agent, "_process_loop", side_effect=controlled_loop):
+        agent.process_async(
+            "model", 1000, 0.0,
+            MagicMock(), MagicMock(), MagicMock(), MagicMock(), completed.set,
+        )
+        assert started.wait(2)
+        agent.stop_processing()
+        assert agent.is_busy is True
+        executor.cancel_current_process.assert_called_once_with()
+        release.set()
+        assert completed.wait(2)
+        assert agent.is_busy is False
+
+
+def test_web_stop_waits_for_worker_completion_before_done_event():
+    session = WebAgentSession.__new__(WebAgentSession)
+    session.agent = MagicMock()
+    session.agent.is_busy = True
+    session._permission_lock = threading.Lock()
+    session._pending = {}
+    events = []
+    session.emit = events.append
+
+    session.stop()
+
+    session.agent.stop_processing.assert_called_once_with()
+    assert {"type": "done"} not in events
+
+
+def test_source_search_is_workspace_relative_and_skips_virtualenv():
+    sandbox = Path("AWS/.data") / f"search-test-{uuid4().hex}"
+    environment = sandbox / ".venv"
+    sandbox.mkdir(parents=True)
+    environment.mkdir()
+    source = sandbox / "source.py"
+    ignored = environment / "ignored.py"
+    source.write_text("def target_symbol():\n    return 1\n", encoding="utf-8")
+    ignored.write_text("def target_symbol():\n    return 2\n", encoding="utf-8")
+    try:
+        executor = MCPToolExecutor(sandbox_root=str(sandbox))
+        result = executor.execute(
+            "search_in_files",
+            {"directory": ".", "query": "target_symbol", "file_pattern": "*.py"},
+        )
+
+        assert "source.py:1" in result
+        assert "ignored.py" not in result
+        assert "1 files" in result
+    finally:
+        source.unlink(missing_ok=True)
+        ignored.unlink(missing_ok=True)
+        environment.rmdir()
+        sandbox.rmdir()
+
+
+def test_large_file_reads_are_contiguous_and_fit_the_model_tool_budget():
+    sandbox = Path("AWS/.data") / f"read-page-test-{uuid4().hex}"
+    sandbox.mkdir(parents=True)
+    source = sandbox / "large.py"
+    source.write_text(
+        "\n".join(f"value_{index} = '{'x' * 80}'" for index in range(1, 1001)),
+        encoding="utf-8",
+    )
+    try:
+        executor = MCPToolExecutor(sandbox_root=str(sandbox))
+        result = executor.execute("read_file", {"path": "large.py", "limit": 2000})
+        numbered = [line for line in result.splitlines() if re.match(r"^\s*\d+\t", line)]
+        numbers = [int(line.split("\t", 1)[0]) for line in numbered]
+
+        assert numbers == list(range(1, len(numbers) + 1))
+        assert len(numbers) < 1000
+        assert "Call read_file again with offset=" in result
+        assert AgentCore._truncate(result) == result
+    finally:
+        source.unlink(missing_ok=True)
+        sandbox.rmdir()
+
+
+def test_python_workflow_and_project_signals_are_in_the_prompt():
+    assert "PYTHON ENGINEERING — PRIMARY WORKFLOW" in SYSTEM_PROMPT
+    assert "check_python" in SYSTEM_PROMPT
+    environment = build_environment_block(str(Path.cwd()))
+    assert "Python project signals" in environment
+    assert "Python validation order" in environment
+
+
 def test_health_route_and_security_headers():
     from fastapi.testclient import TestClient
 
@@ -523,6 +910,7 @@ def test_local_ui_contains_chat_history_compaction_and_attachment_hooks():
     with TestClient(app) as client:
         html = client.get("/").text
         javascript = client.get("/static/app.js").text
+        stylesheet = client.get("/static/style.css").text
 
     assert 'id="session-list"' in html
     assert 'id="new-chat-button"' in html
@@ -548,6 +936,7 @@ def test_local_ui_contains_chat_history_compaction_and_attachment_hooks():
     assert "stop-indicator" in javascript
     assert "assistant_work" in javascript
     assert "work-group" in javascript
+    assert "toolResultFailed" in javascript
     assert "edited-files-card" in javascript
     assert 'case "file_changed"' in javascript
     assert 'type: "edited_files"' in javascript
@@ -555,6 +944,8 @@ def test_local_ui_contains_chat_history_compaction_and_attachment_hooks():
     assert 'type: "compact"' in javascript
     assert 'type: "delete_session"' in javascript
     assert 'type: "set_agent_access"' in javascript
+    assert "--chat-max-width: 1320px" in stylesheet
+    assert "calc((100% - var(--chat-max-width)) / 2)" in stylesheet
 
 
 def test_local_websocket_accepts_runtime_aws_credentials():

@@ -5,13 +5,13 @@ MCP Tool Definitions (Model Context Protocol style)
 MCP_TOOLS = [
     {
         "name": "read_file",
-        "description": "Read a text file. Output is prefixed with 1-based line numbers so you can reference exact locations when editing. Large files are paginated — use offset/limit to read more. For binary Office workbooks (.xlsm/.xlsb/.docm) use read_vba instead.",
+        "description": "Read a contiguous page of a text file with 1-based line numbers. Large files are bounded by line and character budgets so the middle is never silently removed; follow the returned next offset to continue. For binary Office workbooks (.xlsm/.xlsb/.docm) use read_vba instead.",
         "input_schema": {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "The absolute or relative file path to read."},
                 "offset": {"type": "integer", "description": "1-based line number to start reading from. Default 1."},
-                "limit": {"type": "integer", "description": "Maximum number of lines to return. Default 2000."}
+                "limit": {"type": "integer", "description": "Maximum number of lines to return (1-2000). Default 400; a character budget may end the page earlier."}
             },
             "required": ["path"]
         }
@@ -137,14 +137,42 @@ MCP_TOOLS = [
         }
     },
     {
+        "name": "check_python",
+        "description": "Fast, read-only Python syntax validation using the AST parser. Checks one .py file or a directory without importing or executing project code. Use immediately after Python edits, then run the project's focused tests.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Python file or directory to check, relative to the workspace or absolute."},
+                "recursive": {"type": "boolean", "description": "For a directory, check subdirectories while skipping virtual environments and caches. Default true."},
+                "max_files": {"type": "integer", "description": "Maximum Python files to check (1-500). Default 200."}
+            },
+            "required": ["path"]
+        }
+    },
+    {
+        "name": "inspect_python_symbols",
+        "description": "Build a fast, read-only AST index of Python classes, functions, async functions, signatures, line ranges, and first docstring lines without importing the code. Use it to localize relevant definitions before reading or editing files.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Python file or directory to inspect, relative to the workspace or absolute."},
+                "query": {"type": "string", "description": "Optional case-insensitive text used to filter file paths, qualified names, kinds, and signatures."},
+                "max_results": {"type": "integer", "description": "Maximum symbols to return (1-300). Default 100."}
+            },
+            "required": ["path"]
+        }
+    },
+    {
         "name": "run_python_and_fix",
-        "description": "Run a Python script and automatically attempt to fix any errors. Returns the output or error details with file/line info for fixing.",
+        "description": "Run a Python script with the nearest project virtual-environment interpreter, without shell interpolation. Returns stdout, stderr, exit code, timing, and structured traceback details. After a failure, inspect the reported source, fix it, and rerun.",
         "input_schema": {
             "type": "object",
             "properties": {
                 "script_path": {"type": "string", "description": "Path to the Python script to run."},
-                "args": {"type": "string", "description": "Optional command line arguments to pass to the script."},
-                "auto_fix": {"type": "boolean", "description": "If true, parse errors and return structured info for fixing. Default true."}
+                "args": {"type": "string", "description": "Optional command-line arguments. Quote values containing spaces."},
+                "auto_fix": {"type": "boolean", "description": "If true, append structured traceback analysis. Default true."},
+                "working_directory": {"type": "string", "description": "Directory from which to run. Defaults to the selected workspace root."},
+                "timeout_seconds": {"type": "integer", "description": "Timeout from 10-600 seconds. Default 120."}
             },
             "required": ["script_path"]
         }

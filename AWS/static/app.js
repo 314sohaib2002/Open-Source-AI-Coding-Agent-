@@ -29,7 +29,10 @@
   const SESSION_KEY = "aws-agent-ui-session-v1";
   const REQUIRED_PROTOCOL_VERSION = 5;
   const MAX_TRANSCRIPT = 400;
+  const MAX_STORED_TOOL_RESULT = 2500;
+  const MAX_TOTAL_ATTACHMENT_BYTES = 12 * 1024 * 1024;
   const MAX_SESSIONS = 50;
+  const TRANSIENT_TRANSCRIPT_TYPES = new Set(["assistant_work", "tool_call", "tool_result"]);
   const INVALID_PLACEHOLDER_MODELS = new Set([
     "global.anthropic.claude-sonnet-5",
     "global.anthropic.claude-fable-5-1",
@@ -43,6 +46,7 @@
   let compacting = false;
   let agentAccess = false;
   let accessChanging = false;
+  let storageWarningShown = false;
   let mode = "agent";
   let tokensIn = 0;
   let tokensOut = 0;
@@ -142,10 +146,54 @@
     setMode(cfg.mode === "ask" ? "ask" : "agent", false);
   }
 
+  function essentialTranscript(records) {
+    return records
+      .filter((item) => item && !TRANSIENT_TRANSCRIPT_TYPES.has(item.type))
+      .slice(-MAX_TRANSCRIPT);
+  }
+
+  function storeTranscript(id, records) {
+    try {
+      localStorage.setItem(transcriptKey(id), JSON.stringify(records));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function reclaimStoredToolDetails() {
+    // Keep actual conversation messages, summaries and edited-file cards. Old
+    // terminal/tool detail is reproducible and is the first data to discard
+    // when the browser's small localStorage quota is reached.
+    [...sessions]
+      .sort((a, b) => Number(a.updatedAt || 0) - Number(b.updatedAt || 0))
+      .forEach((session) => {
+        if (!session?.id || session.id === sessionId) return;
+        const records = loadTranscript(session.id);
+        const compacted = essentialTranscript(records);
+        if (compacted.length !== records.length) storeTranscript(session.id, compacted);
+      });
+  }
+
   function saveTranscript(entry) {
     transcript.push(entry);
     if (transcript.length > MAX_TRANSCRIPT) transcript = transcript.slice(-MAX_TRANSCRIPT);
-    try { localStorage.setItem(transcriptKey(sessionId), JSON.stringify(transcript)); } catch { /* storage full */ }
+    if (!storeTranscript(sessionId, transcript)) {
+      transcript = essentialTranscript(transcript);
+      if (!storeTranscript(sessionId, transcript)) {
+        reclaimStoredToolDetails();
+      }
+      const stored = storeTranscript(sessionId, transcript);
+      if (!storageWarningShown) {
+        toast(
+          stored
+            ? "Browser storage was full, so older tool details were compacted. Chat messages were preserved."
+            : "Browser storage is full. This newest visual history could not be saved; delete an old chat to free space.",
+          !stored,
+        );
+        storageWarningShown = true;
+      }
+    }
     touchSession(entry);
   }
 
@@ -911,7 +959,8 @@
   }
 
   function toolTarget(tool, input) {
-    const fields = { read_file: "path", write_file: "path", edit_file: "path", list_directory: "path", run_terminal_command: "command", search_files: "pattern", search_in_files: "query", web_search: "query", fetch_webpage: "url" };
+    if (tool === "inspect_python_symbols" && input) return String(input.query || input.path || "");
+    const fields = { read_file: "path", write_file: "path", edit_file: "path", list_directory: "path", check_python: "path", run_python_and_fix: "script_path", run_terminal_command: "command", search_files: "pattern", search_in_files: "query", web_search: "query", fetch_webpage: "url" };
     const key = fields[tool];
     return key && input && input[key] != null ? String(input[key]) : "";
   }
@@ -945,11 +994,25 @@
     return details;
   }
 
+  function toolResultFailed(raw) {
+    const text = String(raw || "");
+    if (/^\s*(error|permission error|command was rejected|the user rejected|tool execution was cancelled)/i.test(text)) return true;
+    if (/python syntax check:\s*failed/i.test(text)) return true;
+    if (/\bEXIT CODE:\s*(?:-\d+|[1-9]\d*)\b/i.test(text)) return true;
+    if (text.trimStart().startsWith("{")) {
+      try {
+        const payload = JSON.parse(text);
+        if (payload && payload.ok === false) return true;
+      } catch { /* non-JSON tool output */ }
+    }
+    return false;
+  }
+
   function applyToolResult(message, record = false) {
     const card = pendingToolCards.shift();
     if (!card) return;
     const raw = String(message.result || "");
-    const failed = /^\s*(error|permission error|command was rejected|the user rejected)/i.test(raw);
+    const failed = toolResultFailed(raw);
     const status = card.querySelector(".tool-status");
     status.textContent = failed ? "failed" : `${message.durationMs || 0} ms`;
     status.classList.add(failed ? "fail" : "ok");
@@ -959,7 +1022,7 @@
       if (failed) activeWorkGroup.classList.add("failed");
       updateWorkGroup(failed ? `${message.tool || "Tool"} failed` : `${message.tool || "Tool"} completed`);
     }
-    if (record) saveTranscript({ type: "tool_result", tool: message.tool, result: raw.slice(0, 10000), durationMs: message.durationMs || 0 });
+    if (record) saveTranscript({ type: "tool_result", tool: message.tool, result: raw.slice(0, MAX_STORED_TOOL_RESULT), durationMs: message.durationMs || 0 });
   }
 
   function trackFileChange(message) {
@@ -979,14 +1042,15 @@
 
   function editedFileRow(file) {
     const row = document.createElement("div");
-    row.className = `edited-file-row${file.action === "delete" ? " deleted" : ""}`;
+    const deleted = file.action.startsWith("delete");
+    row.className = `edited-file-row${deleted ? " deleted" : ""}`;
     const link = document.createElement("a");
     link.href = "#";
     link.className = "vscode-file-link edited-file-link";
     link.dataset.path = file.path;
     link.dataset.line = "1";
     link.dataset.column = "1";
-    link.title = `${file.action === "delete" ? "Deleted: " : "Open in VS Code: "}${file.path}`;
+    link.title = `${deleted ? "Deleted: " : "Open in VS Code: "}${file.path}`;
     link.setAttribute("aria-label", link.title);
     const path = document.createElement("span");
     path.textContent = file.path;
@@ -1086,12 +1150,16 @@
     pre.textContent = kind === "file" ? `${data.path || ""}\n\n${makeDiff(data.old || "", data.new || "")}` : `${data.description || ""}\n\n${data.command || ""}`;
     const actions = document.createElement("div");
     actions.className = "permission-actions";
+    let settled = false;
     [["Allow once", true, false], ["Always allow", true, true], ["Deny", false, false]].forEach(([label, approved, auto]) => {
       const button = document.createElement("button");
       button.className = approved ? "primary compact" : "danger compact";
       button.textContent = label;
       button.addEventListener("click", () => {
-        send({ type: kind === "file" ? "file_permission_response" : "permission_response", id: data.id, approved, auto });
+        if (settled) return;
+        if (!send({ type: kind === "file" ? "file_permission_response" : "permission_response", id: data.id, approved, auto })) return;
+        settled = true;
+        actions.querySelectorAll("button").forEach((item) => { item.disabled = true; });
         actions.remove();
         card.classList.add("resolved");
         title.textContent = approved ? `✓ ${label}` : "✕ Denied";
@@ -1099,7 +1167,7 @@
         group.open = false;
         updateWorkGroup(approved ? "Permission granted; continuing..." : "Permission denied; continuing...");
         if (processing) showThinking();
-      }, { once: true });
+      });
       actions.appendChild(button);
     });
     card.append(title, pre, actions);
@@ -1378,6 +1446,11 @@
     const files = Array.from(fileList || []).slice(0, 20 - attachments.length);
     for (const file of files) {
       try {
+        const attachedBytes = attachments.reduce((total, item) => total + Number(item.size || 0), 0);
+        if (attachedBytes + file.size > MAX_TOTAL_ATTACHMENT_BYTES) {
+          toast("Attachments are limited to 12 MB per message.", true);
+          continue;
+        }
         if (file.type.startsWith("image/")) {
           if (file.size > 4 * 1024 * 1024) { toast(`${file.name} is larger than 4 MB.`, true); continue; }
           const dataUrl = await readDataUrl(file);

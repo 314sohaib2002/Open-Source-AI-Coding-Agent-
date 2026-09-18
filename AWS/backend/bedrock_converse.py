@@ -155,12 +155,13 @@ class BedrockConverseClient:
                 }
             }
         if block_type == "tool_result":
-            return {
-                "toolResult": {
-                    "toolUseId": str(block.get("tool_use_id", "")),
-                    "content": cls._text_content(block.get("content", "")),
-                }
+            result = {
+                "toolUseId": str(block.get("tool_use_id", "")),
+                "content": cls._text_content(block.get("content", "")),
             }
+            if "is_error" in block:
+                result["status"] = "error" if block.get("is_error") else "success"
+            return {"toolResult": result}
         return None
 
     @classmethod

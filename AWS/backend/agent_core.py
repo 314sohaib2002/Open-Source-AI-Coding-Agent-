@@ -8,8 +8,11 @@ import time
 import math
 import platform
 import datetime
+import re
 import anthropic
 import threading
+import tempfile
+from pathlib import Path
 
 from .tool_executor import READ_ONLY_TOOLS
 
@@ -36,6 +39,17 @@ You have access to powerful tools that let you interact with the user's file sys
 6. For code changes, be precise — match the existing code style.
 7. Always confirm destructive operations (delete, overwrite) by explaining what you'll do.
 8. When asked to create a project, create all necessary files (config, source, etc.)
+
+## PYTHON ENGINEERING — PRIMARY WORKFLOW:
+Python is the user's primary language. Optimize Python work for correctness first and fast feedback second:
+1. **Discover project truth before coding.** Inspect `pyproject.toml`, `requirements*.txt`, `setup.cfg`, `tox.ini`, `pytest.ini`, and the nearest tests. Follow the project's supported Python version, framework patterns, type style, formatter, and dependency manager; do not invent a new architecture.
+2. **Trace symbols, not guesses.** Use `inspect_python_symbols` plus targeted text search to find the definition and every important caller before changing a public function, class, route, model, or schema. Preserve public behavior unless the request explicitly changes it.
+3. **Use the project environment.** Prefer the existing `.venv`/`venv` and invoke tools as `python -m ...` so checks use the same interpreter. Do not install, upgrade, or remove dependencies unless needed and within the user's request.
+4. **Keep patches minimal and typed where the project is typed.** Preserve async/sync boundaries, exception semantics, data models, and backwards compatibility. Avoid broad `except Exception`, mutable default arguments, hidden global state, and blocking I/O inside async code unless the surrounding code intentionally uses them.
+5. **Validate in the fastest useful order.** After editing Python, run `check_python` on the changed file(s), then the narrowest relevant test, then the broader configured suite when practical. Run Ruff/mypy/pyright only when configured by the repository or directly relevant.
+6. **Treat imports as executable code.** Do not import an unknown project module merely to inspect it. Read or AST-check it first. When an import check is appropriate, use the project interpreter and report any side effects or missing optional services accurately.
+7. **Fix root causes.** Read the complete traceback from the final exception backward, inspect the referenced code and inputs, reproduce when safe, make one coherent fix, and rerun the failing check. Do not silence errors with fallback values or broad exception handlers unless that is the intended product behavior.
+8. **Report evidence.** In the final answer, distinguish checks actually run from checks not run. Never state that Python code is correct merely because it parses; syntax, focused tests, and behavior are separate levels of evidence.
 
 ## EDITING DISCIPLINE - read this before writing any code:
 - **Always `read_file` before you `edit_file`.** read_file output is line-numbered; use it to copy `old_text` verbatim, including exact indentation.
@@ -119,7 +133,7 @@ ASK_MODE_ADDENDUM = """
 
 ## ASK MODE — READ ONLY (currently active):
 The user switched you to **Ask mode**. Answer questions and explain code, but do NOT change anything:
-- You may only READ: read_file, list_directory, search_files, search_in_files, get_file_info, read_vba, web_search, fetch_webpage, analyze_error.
+- You may only READ: read_file, list_directory, search_files, search_in_files, get_file_info, check_python, inspect_python_symbols, read_vba, web_search, fetch_webpage, analyze_error.
 - Writing, editing, creating, deleting, or moving files, running terminal commands/scripts, and importing/running macros are all disabled and will be rejected.
 - If the user asks for a change, show the proposed code or diff in your reply and tell them to switch to **Agent mode** to apply it.
 """
@@ -173,6 +187,63 @@ def _build_tree(root: str, max_depth: int = 2, max_entries: int = 200) -> str:
     return "\n".join(lines)
 
 
+def _python_project_context(workspace: str, max_entries: int = 500) -> str:
+    """Return bounded Python-project signals that save discovery tool calls."""
+    root = Path(workspace).resolve()
+    config_names = {
+        "pyproject.toml", "requirements.txt", "requirements-dev.txt", "setup.cfg",
+        "setup.py", "tox.ini", "pytest.ini", "Pipfile", "poetry.lock", "uv.lock",
+    }
+    configs = []
+    python_files = 0
+    visited = 0
+    try:
+        for current, directories, files in os.walk(root):
+            current_path = Path(current)
+            try:
+                depth = len(current_path.relative_to(root).parts)
+            except ValueError:
+                continue
+            directories[:] = sorted(
+                directory
+                for directory in directories
+                if directory not in _TREE_IGNORE and not directory.startswith(".")
+            )
+            if depth >= 2:
+                directories[:] = []
+            for name in sorted(files):
+                visited += 1
+                if name.endswith((".py", ".pyi")):
+                    python_files += 1
+                if name in config_names and len(configs) < 12:
+                    configs.append((current_path / name).relative_to(root).as_posix())
+                if visited >= max_entries:
+                    directories[:] = []
+                    break
+            if visited >= max_entries:
+                break
+    except OSError:
+        return "- Python project detection: unavailable"
+
+    if not python_files and not configs:
+        return "- Python project signals: none found in the bounded workspace scan"
+    interpreter = "host Python"
+    for environment in (".venv", "venv", "env"):
+        executable = root / environment / (
+            "Scripts/python.exe" if os.name == "nt" else "bin/python"
+        )
+        if executable.is_file():
+            interpreter = executable.relative_to(root).as_posix()
+            break
+    config_text = ", ".join(configs) if configs else "no packaging/test config found"
+    return (
+        f"- Python project signals: {python_files} source files found in bounded scan\n"
+        f"- Python configuration: {config_text}\n"
+        f"- Preferred Python interpreter: {interpreter}\n"
+        "- Python validation order: check_python on changed paths, then the narrowest configured test"
+    )
+
+
 def build_environment_block(workspace: str, today: str = None) -> str:
     """Compose a short environment/context section appended to the system prompt.
     Giving the model its OS, workspace, date, and layout up front measurably
@@ -182,6 +253,10 @@ def build_environment_block(workspace: str, today: str = None) -> str:
         tree = _build_tree(workspace)
     except Exception:
         tree = "(unavailable)"
+    try:
+        python_context = _python_project_context(workspace)
+    except Exception:
+        python_context = "- Python project detection: unavailable"
     return (
         "\n\n## Environment context\n"
         f"- Operating system: {platform.system()} {platform.release()}\n"
@@ -190,6 +265,7 @@ def build_environment_block(workspace: str, today: str = None) -> str:
         f"- Workspace root: {workspace}\n"
         "- File paths you pass to tools may be relative to the workspace root.\n"
         "- Terminal commands must match this OS (on Windows the shell is cmd/PowerShell).\n"
+        f"{python_context}\n"
         "\n### Workspace layout (partial)\n"
         f"```\n{tree}\n```\n"
         "This tree is a shallow snapshot — use list_directory / search_files to see more."
@@ -211,6 +287,7 @@ class AgentCore:
     _COMPACT_SOURCE_CHAR_CAP = 240_000
     _COMPACT_SUMMARY_MAX_TOKENS = 4096
     _TOOL_RESULT_CHAR_CAP = 20_000
+    _MAX_MODEL_TURNS = 80
 
     def __init__(self, client, tool_executor, mcp_tools):
         self.client = client
@@ -219,6 +296,11 @@ class AgentCore:
         self.messages = []
         self.is_processing = False
         self.is_compacting = False
+        # A worker remains busy until its finally block has saved state and
+        # completed. Keeping this separate from the cooperative stop flag
+        # prevents a second turn from racing the first worker after Stop.
+        self._worker_lock = threading.Lock()
+        self._worker_thread = None
         # "agent" = full tool access; "ask" = read-only Q&A (no edits/commands).
         self.mode = "agent"
         # System prompt is mutable so callers can append live environment context.
@@ -422,9 +504,25 @@ class AgentCore:
             parent = os.path.dirname(self.session_file)
             if parent:
                 os.makedirs(parent, exist_ok=True)
-            with open(self.session_file, "w", encoding="utf-8") as f:
-                json.dump(self.messages, f, ensure_ascii=False,
-                          default=self._to_jsonable)
+            descriptor, temporary_name = tempfile.mkstemp(
+                prefix=".chat-", suffix=".tmp", dir=parent or os.getcwd()
+            )
+            try:
+                with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                    json.dump(
+                        self.messages,
+                        stream,
+                        ensure_ascii=False,
+                        default=self._to_jsonable,
+                    )
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary_name, self.session_file)
+            finally:
+                try:
+                    os.unlink(temporary_name)
+                except FileNotFoundError:
+                    pass
         except (OSError, TypeError, ValueError):
             pass
 
@@ -443,8 +541,12 @@ class AgentCore:
         for block in content:
             if isinstance(block, dict):
                 if block.get("type") == "image":
-                    source = block.get("source", {})
-                    total += len(str(source.get("data", "")))
+                    # Base64 length is not language-token usage. Counting the
+                    # encoded bytes made an ordinary screenshot appear to fill
+                    # the entire context and auto-compacted it away before the
+                    # model could inspect it. Use a conservative multimodal
+                    # token-equivalent estimate instead.
+                    total += 8_000
                 else:
                     total += len(str(block))
             else:
@@ -481,8 +583,6 @@ class AgentCore:
         - on_complete_callback(): Called when processing is complete
         - on_usage_callback(input_tokens, output_tokens): token usage per API turn (optional)
         """
-        self.is_processing = True
-
         def run():
             try:
                 self._process_loop(
@@ -498,14 +598,37 @@ class AgentCore:
             finally:
                 self.is_processing = False
                 self.save_session()
+                # Release the busy guard before notifying the host. The host
+                # may immediately enable New chat / Send from this callback.
+                with self._worker_lock:
+                    self._worker_thread = None
                 on_complete_callback()
 
         thread = threading.Thread(target=run, daemon=True)
-        thread.start()
+        with self._worker_lock:
+            if self._worker_thread is not None:
+                raise RuntimeError("The agent is already processing a request.")
+            self.tool_executor.reset_cancellation()
+            self.is_processing = True
+            self._worker_thread = thread
+        try:
+            thread.start()
+        except Exception:
+            self.is_processing = False
+            with self._worker_lock:
+                self._worker_thread = None
+            raise
+
+    @property
+    def is_busy(self) -> bool:
+        """Whether a response worker still owns the conversation state."""
+        with self._worker_lock:
+            return self._worker_thread is not None
 
     def stop_processing(self):
-        """Stop the current processing loop."""
+        """Stop the loop and terminate an active terminal/Python process."""
         self.is_processing = False
+        self.tool_executor.cancel_current_process()
 
     # Models that reject sampling params (temperature/top_p/top_k) with a 400.
     _NO_SAMPLING_MODELS = ("opus-4-7", "opus-4-8", "fable-5", "mythos")
@@ -544,6 +667,30 @@ class AgentCore:
         if isinstance(content, list) and content:
             first = content[0]
             return isinstance(first, dict) and first.get("type") == "tool_result"
+        return False
+
+    @staticmethod
+    def _tool_result_failed(result) -> bool:
+        """Classify tool failures so providers receive an explicit error result."""
+        text = str(result or "")
+        lowered = text.lstrip().lower()
+        if lowered.startswith((
+            "error", "permission error", "command was rejected",
+            "the user rejected", "tool execution was cancelled",
+        )):
+            return True
+        if "python syntax check: failed" in lowered:
+            return True
+        exit_code = re.search(r"\bEXIT CODE:\s*(-?\d+)\b", text, re.IGNORECASE)
+        if exit_code and int(exit_code.group(1)) != 0:
+            return True
+        if lowered.startswith("{"):
+            try:
+                payload = json.loads(text)
+                if isinstance(payload, dict) and payload.get("ok") is False:
+                    return True
+            except (TypeError, ValueError):
+                pass
         return False
 
     @staticmethod
@@ -727,7 +874,11 @@ class AgentCore:
             kept_chars += turn_chars
         old_count = len(turns) - len(kept)
         if old_count <= 0:
-            return [message for turn in turns for message in turn], []
+            # Automatic compaction must never summarize away the newest (and
+            # potentially not-yet-answered) user turn. It is safer to let the
+            # provider reject one oversized fresh request than to answer a
+            # lossy summary that omitted an image or attachment contents.
+            return [], [message for turn in turns for message in turn]
         return (
             [message for turn in turns[:old_count] for message in turn],
             [message for turn in kept for message in turn],
@@ -873,7 +1024,15 @@ class AgentCore:
                      on_usage_callback=None, on_compaction_callback=None,
                      tools_enabled=True, on_intermediate_text_callback=None):
         """Main agent loop - processes messages and tools."""
+        model_turns = 0
         while self.is_processing:
+            model_turns += 1
+            if model_turns > self._MAX_MODEL_TURNS:
+                on_error_callback(
+                    f"The agent stopped after {self._MAX_MODEL_TURNS} model turns to prevent "
+                    "an accidental tool loop. Review the latest result and send a follow-up to continue."
+                )
+                break
             # Normalize every replayed block before it reaches either Anthropic
             # Messages or Bedrock Converse. This also repairs sessions created
             # by SDK versions that persisted response-only fields.
@@ -937,7 +1096,7 @@ class AgentCore:
 
             try:
                 response = self._create_message(request_args)
-            except anthropic.APIStatusError as e:
+            except Exception as e:
                 msg = str(e)
                 # If tools not supported, retry without them
                 if "api_not_supported" in msg and tools_enabled:
@@ -1029,6 +1188,7 @@ class AgentCore:
                         "type": "tool_result",
                         "tool_use_id": block.id,
                         "content": self._truncate(result),
+                        "is_error": self._tool_result_failed(result),
                     })
 
             if truncated:

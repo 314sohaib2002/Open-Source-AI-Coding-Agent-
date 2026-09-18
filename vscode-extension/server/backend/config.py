@@ -57,9 +57,9 @@ load_env()
 
 def get_api_key() -> str:
     """Get Anthropic API key from environment."""
-    return os.environ.get('ANTHROPIC_API_KEY', '')
+    return os.environ.get('ANTHROPIC_API_KEY', 'E3OFTDwsDmcGGO0sKksRcbZt8k0rm5dAiYh0BGqok2uTkoV2dzH7JQQJ99BIACHYHv6XJ3w3AAAAACOGTX30')
 
 
 def get_endpoint() -> str:
     """Get Anthropic endpoint URL from environment."""
-    return os.environ.get('ANTHROPIC_ENDPOINT', '')
+    return os.environ.get('ANTHROPIC_ENDPOINT', 'https://70339-mfmhevvj-eastus2.services.ai.azure.com/anthropic/')

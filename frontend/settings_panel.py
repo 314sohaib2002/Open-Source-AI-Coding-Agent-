@@ -11,7 +11,7 @@ except ImportError:
 
 
 class SettingsPanel:
-    """Manages the settings sidebar with API, model, and workspace configuration."""
+    """Manages the settings sidebar with model and workspace configuration."""
 
     def __init__(self, parent, colors, model_presets, mcp_tools, db=None):
         self.parent = parent
@@ -26,8 +26,6 @@ class SettingsPanel:
         default_preset = model_presets[default_name]
 
         # Variables
-        self.api_key_var = tk.StringVar()
-        self.endpoint_var = tk.StringVar()
         self.model_var = tk.StringVar(value=default_preset.get("model", ""))
         self.max_tokens_var = tk.StringVar(value=str(default_preset.get("max_tokens", 8192)))
         self.temp_var = tk.StringVar(value=str(default_preset.get("temperature", 1)))
@@ -63,40 +61,16 @@ class SettingsPanel:
 
         pad = {"padx": 10, "pady": 4}
 
-        # ── Connection ──
-        tk.Label(scroll_frame, text="⚙️ CONNECTION", font=("Segoe UI", 10, "bold"),
+        # ── Model Selection ──
+        tk.Label(scroll_frame, text="🧠 MODEL", font=("Segoe UI", 10, "bold"),
                 bg=c["bg_dark"], fg=c["accent"]).pack(anchor="w", padx=10, pady=(12, 4))
 
-        tk.Label(scroll_frame, text="API Key:", bg=c["bg_dark"], fg=c["text"],
-                font=("Segoe UI", 9)).pack(anchor="w", padx=10)
-        api_entry = tk.Entry(scroll_frame, textvariable=self.api_key_var, show="•",
-                           bg=c["bg_light"], fg=c["text"], insertbackground=c["text"],
-                           relief="flat", font=("Consolas", 10))
-        api_entry.pack(fill="x", **pad)
-
-        tk.Label(scroll_frame, text="Endpoint URL (optional):", bg=c["bg_dark"], fg=c["text"],
-                font=("Segoe UI", 9)).pack(anchor="w", padx=10)
-        ep_entry = tk.Entry(scroll_frame, textvariable=self.endpoint_var,
-                          bg=c["bg_light"], fg=c["text"], insertbackground=c["text"],
-                          relief="flat", font=("Consolas", 10))
-        ep_entry.pack(fill="x", **pad)
-
-        self.connect_btn = tk.Button(scroll_frame, text="🔌 Connect", font=("Segoe UI", 10, "bold"),
-                                    bg=c["accent"], fg=c["bg_dark"], relief="flat", cursor="hand2")
-        self.connect_btn.pack(fill="x", padx=10, pady=(6, 10))
-
-        # ── Model Selection ──
-        sep = tk.Frame(scroll_frame, bg=c["border"], height=1)
-        sep.pack(fill="x", padx=10, pady=4)
-
-        tk.Label(scroll_frame, text="🧠 MODEL", font=("Segoe UI", 10, "bold"),
-                bg=c["bg_dark"], fg=c["accent"]).pack(anchor="w", padx=10, pady=(8, 4))
-
-        tk.Label(scroll_frame, text="Model / Deployment ID:", bg=c["bg_dark"], fg=c["text"],
+        tk.Label(scroll_frame, text="Model / Deployment ID (fixed):", bg=c["bg_dark"], fg=c["text"],
                 font=("Segoe UI", 9)).pack(anchor="w", padx=10)
         self.model_entry = tk.Entry(scroll_frame, textvariable=self.model_var,
                                    bg=c["bg_light"], fg=c["text"], insertbackground=c["text"],
-                                   relief="flat", font=("Consolas", 10))
+                                   relief="flat", font=("Consolas", 10), state="readonly",
+                                   readonlybackground=c["bg_light"])
         self.model_entry.pack(fill="x", **pad)
 
         tk.Label(scroll_frame, text="Max Tokens:", bg=c["bg_dark"], fg=c["text"],
@@ -263,12 +237,6 @@ class SettingsPanel:
     def _on_mousewheel(self, event):
         """Handle mousewheel scrolling."""
         self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
-
-    def get_api_key(self):
-        return self.api_key_var.get().strip()
-
-    def get_endpoint(self):
-        return self.endpoint_var.get().strip()
 
     def get_model_config(self):
         return {

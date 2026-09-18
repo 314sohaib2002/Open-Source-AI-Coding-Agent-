@@ -16,7 +16,7 @@ from .chat_panel import ChatPanel
 from .settings_panel import SettingsPanel
 from .tool_log_panel import ToolLogPanel
 
-# Import config functions for auto-loading credentials
+# Import credentials embedded in the desktop backend
 try:
     from backend.config import get_api_key, get_endpoint
 except ImportError:
@@ -75,6 +75,9 @@ class CodingAgentApp:
         self._poll_queue()
         self._load_or_create_session()
         self._setup_keyboard_shortcuts()
+        # Credentials are embedded in backend/config.py, so connect as soon as
+        # the Tk event loop starts instead of requiring a button click.
+        self.root.after(0, self._connect)
 
     def _build_ui(self):
         c = self.colors
@@ -155,7 +158,6 @@ class CodingAgentApp:
         self.sidebar_frame.pack_propagate(False)
         
         self.settings_panel = SettingsPanel(self.sidebar_frame, c, self.model_presets, self.mcp_tools, self.db)
-        self.settings_panel.connect_btn.config(command=self._connect)
         self.settings_panel.dir_btn.config(command=self._change_directory)
         self.settings_panel.clear_btn.config(command=self._clear_conversation)
         self.settings_panel.export_btn.config(command=self._export_conversation)
@@ -184,9 +186,6 @@ class CodingAgentApp:
         self.tool_executor._permission_callback = self._request_terminal_permission
         self.tool_executor._file_permission_callback = self._request_file_permission
         
-        # Auto-load credentials from .env
-        self._load_env_credentials()
-
     # ── SIDEBAR TOGGLE ──
     def _toggle_sidebar(self):
         """Toggle sidebar visibility."""
@@ -738,19 +737,6 @@ class CodingAgentApp:
         for child in widget.winfo_children():
             self._retheme_widget(child, cmap)
 
-    # ── AUTO-LOAD CREDENTIALS ──
-    def _load_env_credentials(self):
-        """Load API credentials from .env file into the settings panel."""
-        api_key = get_api_key()
-        endpoint = get_endpoint()
-        
-        if api_key:
-            self.settings_panel.api_key_var.set(api_key)
-            self._tool_log("🔑 Loaded API key from .env")
-        if endpoint:
-            self.settings_panel.endpoint_var.set(endpoint)
-            self._tool_log(f"🌐 Loaded endpoint from .env: {endpoint}")
-
     # ── TERMINAL PERMISSION DIALOG ──
     def _request_terminal_permission(self, command: str, description: str) -> bool:
         """Request permission to run a command.
@@ -993,12 +979,15 @@ class CodingAgentApp:
 
     # ── CONNECTION ──
     def _connect(self):
-        api_key = self.settings_panel.get_api_key()
+        api_key = get_api_key()
         if not api_key:
-            messagebox.showwarning("Missing API Key", "Please enter your API key.")
+            messagebox.showwarning(
+                "Missing API Key",
+                "Set ANTHROPIC_API_KEY in backend/config.py, then restart the app.",
+            )
             return
 
-        endpoint = self.settings_panel.get_endpoint()
+        endpoint = get_endpoint()
         try:
             kwargs = {"api_key": api_key}
             if endpoint:

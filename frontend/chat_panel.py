@@ -898,7 +898,7 @@ class ChatPanel:
         self.chat_display.insert("end", "  👋 Welcome to your AI Coding Agent\n", "welcome_title")
         self.chat_display.insert(
             "end",
-            "  Connect your API key in the sidebar, then ask me to build, run, "
+            "  Connected with the built-in credentials. Ask me to build, run, "
             "or debug anything.\n  Try one of these to get started:\n\n",
             "welcome_sub",
         )

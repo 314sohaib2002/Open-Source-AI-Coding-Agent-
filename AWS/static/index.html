@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI Coding Agent &middot; AWS Bedrock</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div id="app-shell" class="app-shell">
+    <header class="topbar">
+      <button id="sidebar-toggle" class="icon-button menu-button" title="Toggle navigation" aria-label="Toggle navigation">&#9776;</button>
+      <div class="brand-mark" aria-hidden="true"><span>&lt;/&gt;</span></div>
+      <div class="brand-copy">
+        <strong>AI Coding Agent</strong>
+        <span>AWS Bedrock &middot; local workspace</span>
+      </div>
+      <div class="workspace-pill" id="workspace-pill" title="Current tool sandbox">Loading workspace&hellip;</div>
+      <div class="role-legend" aria-label="Message colour key">
+        <span class="legend-user">You</span>
+        <span class="legend-agent">Agent</span>
+        <span class="legend-tool">Tools</span>
+        <span class="legend-system">System</span>
+        <span class="legend-error">Errors</span>
+      </div>
+      <div class="topbar-spacer"></div>
+      <span id="context-count" class="context-count" title="Estimated active model context">Context 0%</span>
+      <span id="token-count" class="token-count">&uarr;0 &darr;0</span>
+      <span id="connection-status" class="status offline"><i></i>Disconnected</span>
+      <button id="export-button" class="icon-button" title="Export conversation" aria-label="Export conversation">&#8681;</button>
+    </header>
+
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-scroll">
+        <section class="panel-section chats-section">
+          <div class="section-heading">
+            <span>CHATS</span>
+            <button id="new-chat-button" class="new-chat-button" type="button">+ New chat</button>
+          </div>
+          <div id="session-list" class="session-list" aria-label="Chat history"></div>
+        </section>
+
+        <details class="panel-section slide-panel" open>
+          <summary class="section-heading">
+            <span>BEDROCK CONNECTION</span>
+            <span class="section-heading-side"><span class="lock-label">Windows encrypted</span><i class="panel-chevron" aria-hidden="true"></i></span>
+          </summary>
+          <div class="slide-panel-body">
+            <label>Access key ID
+              <input id="access-key" type="password" autocomplete="off" spellcheck="false"
+                     placeholder="AKIA&hellip;">
+            </label>
+            <label>Secret access key
+              <input id="secret-key" type="password" autocomplete="off" spellcheck="false"
+                     placeholder="Required with access key">
+            </label>
+            <button id="connect-button" class="primary full">Save &amp; Connect</button>
+            <button id="forget-button" class="secondary full credential-action">Forget saved keys</button>
+            <p class="security-note">Keys are never stored in the browser or source code. They are encrypted on disk with Windows DPAPI and can only be opened by this Windows user on this computer.</p>
+          </div>
+        </details>
+
+        <details class="panel-section slide-panel" open>
+          <summary class="section-heading">
+            <span>MODEL</span>
+            <span class="section-heading-side"><i class="panel-chevron" aria-hidden="true"></i></span>
+          </summary>
+          <div class="slide-panel-body">
+            <label>AWS region
+              <input id="region" type="text" spellcheck="false" value="us-east-1">
+            </label>
+            <label>Model / inference profile ID
+              <input id="model" list="model-options" spellcheck="false" autocomplete="off"
+                     placeholder="Select a preset or type any new Bedrock ID">
+              <datalist id="model-options"></datalist>
+              <span class="field-hint">AWS-listed models appear after connection. You can also paste any exact future Bedrock ID.</span>
+            </label>
+          </div>
+        </details>
+
+        <section class="panel-section context-section">
+          <div class="section-heading">
+            <span>CONTEXT</span>
+            <span id="context-percent" class="context-percent">0%</span>
+          </div>
+          <div class="context-meter" role="progressbar" aria-label="Active model context" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <span id="context-meter-fill"></span>
+          </div>
+          <div id="context-detail" class="context-detail">About 0 tokens in active context</div>
+          <p id="context-threshold" class="security-note">Automatically compacts at 100% of the working context budget.</p>
+        </section>
+
+        <section class="panel-section">
+          <div class="section-heading"><span>WORKSPACE</span></div>
+          <label>Local directory used by tools
+            <span class="workspace-input-row">
+              <input id="workspace" type="text" spellcheck="false">
+              <button id="browse-workspace" class="secondary" type="button">Browse&hellip;</button>
+            </span>
+          </label>
+          <button id="apply-workspace" class="secondary full">Apply workspace</button>
+          <p class="security-note">File tools are sandboxed to this directory. Commands and edits still require approval in Agent mode.</p>
+        </section>
+      </div>
+    </aside>
+
+    <main class="main-column">
+      <div id="messages" class="messages" aria-live="polite">
+        <div id="welcome" class="welcome">
+          <div class="welcome-eyebrow"><i></i> LOCAL &middot; PRIVATE &middot; TOOL ENABLED</div>
+          <div class="welcome-icon" aria-hidden="true"><span>&lt;/&gt;</span></div>
+          <h1>Turn ideas into <span>working code.</span></h1>
+          <p>Your focused coding workspace powered by Claude on AWS Bedrock. Inspect projects, edit files, run commands, and keep every conversation organized.</p>
+          <div class="capability-strip" aria-label="Agent capabilities">
+            <span>Context-aware</span>
+            <span>File attachments</span>
+            <span>Terminal tools</span>
+            <span>Auto compact</span>
+          </div>
+          <div class="starter-grid">
+            <button class="starter" data-prompt="Review this workspace and explain its architecture.">
+              <span class="starter-icon">&#9711;</span>
+              <span class="starter-copy"><strong>Review the project</strong><small>Map the codebase and main flows</small></span>
+              <span class="starter-arrow">&rarr;</span>
+            </button>
+            <button class="starter" data-prompt="Run the available tests, diagnose any failures, and propose fixes.">
+              <span class="starter-icon">&#10003;</span>
+              <span class="starter-copy"><strong>Check the tests</strong><small>Run, diagnose, and repair</small></span>
+              <span class="starter-arrow">&rarr;</span>
+            </button>
+            <button class="starter" data-prompt="Find the highest-impact reliability issue in this workspace and fix it.">
+              <span class="starter-icon">&#10022;</span>
+              <span class="starter-copy"><strong>Improve reliability</strong><small>Find and fix a concrete issue</small></span>
+              <span class="starter-arrow">&rarr;</span>
+            </button>
+            <button class="starter" data-prompt="Show me the current workspace structure and suggest the next useful task.">
+              <span class="starter-icon">&#8984;</span>
+              <span class="starter-copy"><strong>Explore files</strong><small>Understand what is here</small></span>
+              <span class="starter-arrow">&rarr;</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <button id="jump-latest" class="jump-latest hidden">&darr; Latest</button>
+
+      <details id="activity-panel" class="activity-panel">
+        <summary><span>Tool activity</span><span id="activity-count" class="activity-count">0</span></summary>
+        <div id="activity-log" class="activity-log"><span class="muted">No tool activity yet.</span></div>
+      </details>
+
+      <div class="composer-wrap">
+        <div id="attachment-list" class="attachment-list"></div>
+        <div class="composer">
+          <textarea id="prompt" rows="1" placeholder="Ask the agent to build, run, or fix something&hellip;"></textarea>
+          <div class="composer-actions">
+            <div class="mode-toggle" title="Ask mode is read-only">
+              <button id="agent-mode" class="mode active">Agent</button>
+              <button id="ask-mode" class="mode">Ask</button>
+            </div>
+            <button id="agent-access-button" class="access-button" type="button" title="Agent mode only: allow terminal commands and file changes without individual prompts">Allow terminal + edits</button>
+            <button id="attach-button" class="secondary compact" title="Attach files">+ Attach</button>
+            <button id="attach-folder-button" class="secondary compact" title="Attach a folder">+ Folder</button>
+            <span class="composer-shortcut">Enter to send &middot; Shift+Enter for a new line</span>
+            <div class="composer-spacer"></div>
+            <button id="compact-button" class="secondary compact" title="Summarize older model context; /compact also works">Compact</button>
+            <button id="send-button" class="primary compact send-action" type="button" title="Send message">
+              <span>Send</span><span class="send-arrow" aria-hidden="true">&uarr;</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <input id="file-input" type="file" multiple hidden>
+  <input id="folder-input" type="file" webkitdirectory multiple hidden>
+  <div id="toast-region" class="toast-region" aria-live="assertive"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

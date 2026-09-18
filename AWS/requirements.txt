@@ -1,0 +1,8 @@
+# AWS Bedrock localhost UI
+anthropic[bedrock]>=0.40.0
+fastapi>=0.110.0
+uvicorn>=0.29.0
+
+# Optional tool integrations (features degrade gracefully when absent)
+oletools>=0.60
+pywin32>=306 ; sys_platform == "win32"

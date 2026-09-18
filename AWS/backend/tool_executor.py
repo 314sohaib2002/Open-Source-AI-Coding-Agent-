@@ -1,0 +1,1256 @@
+"""
+MCP Tool Executor - Handles execution of all MCP tools
+Includes path sandboxing, dangerous command blocking, and permission prompts.
+"""
+
+import os
+import json
+import subprocess
+import shutil
+import datetime
+import re
+import html as html_lib
+import urllib.error
+import urllib.request
+import urllib.parse
+import xml.etree.ElementTree as ET
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Optional, Callable
+
+
+# Commands that are always blocked (case-insensitive regex patterns)
+BLOCKED_COMMAND_PATTERNS = [
+    r'\brm\s+-rf\s+[/\\]',            # rm -rf /
+    r'\bformat\s+[a-zA-Z]:',           # format C:
+    r'\bmkfs\b',                        # mkfs
+    r'\bdd\s+if=',                      # dd if=
+    r'>\s*/dev/sd[a-z]',               # write to raw disk
+    r'\b:(){ :\|:& };:',              # fork bomb
+    r'\bshutdown\b',                    # shutdown
+    r'\breboot\b',                      # reboot
+    r'\binit\s+[0-6]',                 # init runlevel
+    r'\bhalt\b',                        # halt
+    r'\bpoweroff\b',                    # poweroff
+]
+
+# Tools that only observe the system — the full set allowed in Ask mode.
+# Everything NOT listed here mutates state (writes, deletes, runs commands)
+# and is rejected while the executor is in read-only mode.
+READ_ONLY_TOOLS = {
+    "read_file", "list_directory", "search_files", "search_in_files",
+    "get_file_info", "analyze_error", "web_search", "fetch_webpage", "read_vba",
+}
+
+# Warn (log) but allow these patterns
+WARNED_COMMAND_PATTERNS = [
+    r'\brm\s+-rf\b',                   # rm -rf (not root)
+    r'\bsudo\b',                        # sudo
+    r'\bcurl\b.*\|\s*(ba)?sh',         # curl | bash
+    r'\bwget\b.*\|\s*(ba)?sh',         # wget | bash
+    r'\bchmod\s+777\b',               # chmod 777
+    r'\bnpm\s+install\s+-g\b',        # global npm install
+    r'\bpip\s+install\b(?!.*--user)',  # pip install without --user
+]
+
+
+class SimpleHTMLTextExtractor(HTMLParser):
+    """Simple HTML parser to extract text content."""
+    
+    def __init__(self):
+        super().__init__()
+        self.text_parts = []
+        self.skip_tags = {'script', 'style', 'nav', 'footer', 'header', 'aside'}
+        self.current_tag = None
+        
+    def handle_starttag(self, tag, attrs):
+        self.current_tag = tag
+        
+    def handle_endtag(self, tag):
+        if tag in ('p', 'div', 'br', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'):
+            self.text_parts.append('\n')
+        self.current_tag = None
+        
+    def handle_data(self, data):
+        if self.current_tag not in self.skip_tags:
+            text = data.strip()
+            if text:
+                self.text_parts.append(text + ' ')
+    
+    def get_text(self):
+        return ''.join(self.text_parts).strip()
+
+
+class DuckDuckGoResultParser(HTMLParser):
+    """Extract result links and snippets from DuckDuckGo HTML/Lite pages."""
+
+    _LINK_CLASSES = {"result__a", "result-link"}
+    _SNIPPET_CLASSES = {"result__snippet", "result-snippet"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.links = []
+        self.snippets = []
+        self._link = None
+        self._link_depth = 0
+        self._snippet_parts = None
+        self._snippet_depth = 0
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        classes = set(attrs.get("class", "").split())
+
+        if self._link_depth:
+            self._link_depth += 1
+        elif tag == "a" and classes.intersection(self._LINK_CLASSES):
+            self._link = {"url": attrs.get("href", ""), "parts": []}
+            self._link_depth = 1
+
+        if self._snippet_depth:
+            self._snippet_depth += 1
+        elif classes.intersection(self._SNIPPET_CLASSES):
+            self._snippet_parts = []
+            self._snippet_depth = 1
+
+    def handle_endtag(self, tag):
+        if self._link_depth:
+            self._link_depth -= 1
+            if self._link_depth == 0 and self._link is not None:
+                title = " ".join(self._link["parts"]).strip()
+                if title and self._link["url"]:
+                    self.links.append((self._link["url"], title))
+                self._link = None
+
+        if self._snippet_depth:
+            self._snippet_depth -= 1
+            if self._snippet_depth == 0 and self._snippet_parts is not None:
+                self.snippets.append(" ".join(self._snippet_parts).strip())
+                self._snippet_parts = None
+
+    def handle_data(self, data):
+        text = " ".join(data.split())
+        if not text:
+            return
+        if self._link is not None:
+            self._link["parts"].append(text)
+        if self._snippet_parts is not None:
+            self._snippet_parts.append(text)
+
+
+class MCPToolExecutor:
+    """Executes MCP tools and returns results. Includes safety features and permission prompts."""
+
+    def __init__(self, log_callback: Optional[Callable[[str], None]] = None,
+                 sandbox_root: Optional[str] = None,
+                 permission_callback: Optional[Callable[[str, str], bool]] = None,
+                 file_permission_callback: Optional[Callable[[str, str, str, str], bool]] = None,
+                 file_change_callback: Optional[Callable[[str, str, str, str], None]] = None):
+        """
+        Args:
+            log_callback: Function to call for logging tool activity.
+            sandbox_root: If set, restricts file operations to this directory.
+            permission_callback: Function to request user permission for terminal commands.
+                                 Takes (command, description) and returns True if approved.
+            file_permission_callback: Function to request approval for file changes.
+                                 Takes (path, old_content, new_content, action) and
+                                 returns True if approved.
+            file_change_callback: Called after a text file is changed successfully.
+                                 Takes (path, old_content, new_content, action).
+        """
+        self.log: Callable[[str], None] = log_callback or print
+        self._sandbox_root: Optional[Path] = (
+            Path(sandbox_root).resolve() if sandbox_root else None
+        )
+        self._permission_callback: Optional[Callable[[str, str], bool]] = permission_callback
+        self._file_permission_callback = file_permission_callback
+        self._file_change_callback = file_change_callback
+        self._auto_approve_commands = False  # Can be toggled by user
+        self._auto_approve_files = False      # Can be toggled by user
+        # Ask mode: when True, every non-read-only tool is rejected before it
+        # runs — a hard guarantee on top of the model-side tool filtering.
+        self.read_only = False
+
+    @property
+    def sandbox_root(self) -> Optional[Path]:
+        return self._sandbox_root
+
+    @sandbox_root.setter
+    def sandbox_root(self, value: Optional[str]):
+        self._sandbox_root = Path(value).resolve() if value else None
+
+    def _check_path_sandbox(self, path: str) -> Path:
+        """
+        Resolve a path and verify it falls within the sandbox root.
+        Raises PermissionError if the path escapes the sandbox.
+        """
+        p = Path(path).expanduser().resolve()
+
+        if self._sandbox_root is not None:
+            try:
+                p.relative_to(self._sandbox_root)
+            except ValueError:
+                raise PermissionError(
+                    f"Access denied: '{p}' is outside the allowed workspace "
+                    f"'{self._sandbox_root}'. Change your working directory first."
+                )
+        return p
+
+    def _check_command_safety(self, command: str) -> tuple[bool, str]:
+        """
+        Check if a shell command is safe to execute.
+        Returns (is_safe, message).
+        """
+        cmd_lower = command.lower().strip()
+
+        # Check blocked patterns
+        for pattern in BLOCKED_COMMAND_PATTERNS:
+            if re.search(pattern, cmd_lower):
+                return False, (
+                    f"🚫 BLOCKED: Command matches dangerous pattern '{pattern}'. "
+                    f"This command could cause irreversible damage."
+                )
+
+        # Check warned patterns (allow but log)
+        warnings = []
+        for pattern in WARNED_COMMAND_PATTERNS:
+            if re.search(pattern, cmd_lower):
+                warnings.append(pattern)
+
+        if warnings:
+            self.log(f"⚠️ Warning: command matched patterns: {warnings}")
+
+        return True, ""
+
+    def execute(self, tool_name: str, tool_input: dict) -> str:
+        """Route tool calls to the correct handler."""
+        if self.read_only and tool_name not in READ_ONLY_TOOLS:
+            self.log(f"🚫 Blocked '{tool_name}' — Ask mode is read-only")
+            return (f"Error: '{tool_name}' is disabled in Ask mode (read-only). "
+                    "No files or system state may be changed. Explain the change "
+                    "instead and ask the user to switch to Agent mode to apply it.")
+        handler = getattr(self, f"_tool_{tool_name}", None)
+        if handler is None:
+            return f"Error: Unknown tool '{tool_name}'"
+        try:
+            return handler(**tool_input)
+        except PermissionError as e:
+            self.log(f"🚫 Permission denied: {e}")
+            return f"Permission Error: {e}"
+        except Exception as e:
+            return f"Error executing {tool_name}: {str(e)}"
+
+    # ─── File Tools ──────────────────────────────────────────
+
+    # Files bigger than this are paginated so a single read can't blow the
+    # context window. The model can request more with offset/limit.
+    _READ_DEFAULT_LINES = 2000
+
+    def _tool_read_file(self, path: str, offset: int = 1, limit: int = None) -> str:
+        """Read a file and return it with 1-based line numbers.
+
+        Line numbers let the model reference and edit exact locations. Large
+        files are paginated: `offset` is the first line (1-based), `limit` the
+        max number of lines. Binary/Office files (.xlsm, .docx, etc.) should be
+        read with the dedicated tools instead — this returns a hint for those.
+        """
+        p = self._check_path_sandbox(path)
+        if not p.exists():
+            return f"Error: File not found: {p}"
+        if not p.is_file():
+            return f"Error: Path is not a file: {p}"
+
+        # Steer the model to the right tool for binary Office containers.
+        if p.suffix.lower() in {".xlsm", ".xlsb", ".xls", ".docm", ".dotm", ".xlam"}:
+            return (
+                f"'{p.name}' is a binary Office workbook — read_file cannot show its "
+                f"contents. Use read_vba to extract its macros/modules instead."
+            )
+
+        try:
+            content = p.read_text(encoding="utf-8", errors="replace")
+        except Exception as e:
+            return f"Error reading file: {e}"
+
+        lines = content.splitlines()
+        total = len(lines)
+
+        try:
+            offset = max(1, int(offset))
+        except (TypeError, ValueError):
+            offset = 1
+        if limit is None:
+            limit = self._READ_DEFAULT_LINES
+        try:
+            limit = max(1, int(limit))
+        except (TypeError, ValueError):
+            limit = self._READ_DEFAULT_LINES
+
+        start = offset - 1
+        end = min(total, start + limit)
+        window = lines[start:end]
+
+        width = len(str(end)) if end else 1
+        numbered = "\n".join(f"{start + i + 1:>{width}}\t{line}"
+                             for i, line in enumerate(window))
+
+        self.log(f"📖 Read file: {p} (lines {start + 1}-{end} of {total})")
+
+        header = f"File: {p} ({total} lines total)"
+        if end < total:
+            header += (f" — showing lines {start + 1}-{end}. "
+                       f"Call read_file again with offset={end + 1} for more.")
+        elif start > 0:
+            header += f" — showing lines {start + 1}-{end}."
+        return header + "\n" + numbered
+
+    def _request_file_change(self, path: Path, old: str, new: str, action: str) -> bool:
+        """Ask the user to approve a file change (shows a diff). True if approved."""
+        if self._auto_approve_files or not self._file_permission_callback:
+            return True
+        return bool(self._file_permission_callback(str(path), old, new, action))
+
+    def _notify_file_change(self, path: Path, old: str, new: str, action: str) -> None:
+        """Report a completed change without allowing UI failures to fail the tool."""
+        if not self._file_change_callback:
+            return
+        try:
+            self._file_change_callback(str(path), old, new, action)
+        except Exception as exc:
+            self.log(f"Could not report file change for {path}: {exc}")
+
+    def _tool_write_file(self, path: str, content: str) -> str:
+        p = self._check_path_sandbox(path)
+        try:
+            existed = p.exists() and p.is_file()
+            old = ""
+            if existed:
+                try:
+                    old = p.read_text(encoding="utf-8", errors="replace")
+                except Exception:
+                    old = ""
+
+            action = "Overwrite" if existed else "Create"
+            if not self._request_file_change(p, old, content, action):
+                self.log(f"⛔ File {action.lower()} rejected by user: {p}")
+                return f"The user rejected the request to {action.lower()} {p}."
+
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+            self._notify_file_change(p, old, content, action)
+            verb = "Overwrote" if existed else "Created"
+            self.log(f"✍️ {verb} file: {p} ({len(content)} chars)")
+            return f"Successfully wrote {len(content)} characters to {p}"
+        except Exception as e:
+            return f"Error writing file: {e}"
+
+    @staticmethod
+    def _normalize_newlines(s: str) -> str:
+        return s.replace("\r\n", "\n").replace("\r", "\n")
+
+    @staticmethod
+    def _locate_loose(content: str, old: str):
+        """Find line-aligned matches of `old` in `content`, ignoring trailing
+        whitespace per line (tolerates trailing-space / indentation drift).
+        Returns a list of (start_line, end_line) 0-based, end-exclusive, or None.
+        """
+        content_lines = content.split("\n")
+        old_lines = old.split("\n")
+        if old_lines and old_lines[-1] == "":
+            old_lines = old_lines[:-1]
+        if not old_lines:
+            return None
+        stripped_old = [ln.rstrip() for ln in old_lines]
+        n = len(old_lines)
+        matches = []
+        for i in range(len(content_lines) - n + 1):
+            if [content_lines[i + j].rstrip() for j in range(n)] == stripped_old:
+                matches.append((i, i + n))
+        return matches or None
+
+    @staticmethod
+    def _apply_loose(content: str, spans, new: str, replace_all: bool) -> str:
+        content_lines = content.split("\n")
+        new_block = new.split("\n")
+        if new_block and new_block[-1] == "":
+            new_block = new_block[:-1]
+        if not replace_all:
+            spans = spans[:1]
+        for start, end in sorted(spans, reverse=True):  # end-first keeps indices valid
+            content_lines[start:end] = new_block
+        return "\n".join(content_lines)
+
+    def _tool_edit_file(self, path: str, old_text: str, new_text: str,
+                        replace_all: bool = False) -> str:
+        p = self._check_path_sandbox(path)
+        if not p.exists():
+            return f"Error: File not found: {p}"
+        try:
+            # Read raw so we can detect the real line-ending style — read_text()
+            # would normalize CRLF→LF and we'd silently rewrite the whole file.
+            raw = p.read_bytes()
+        except Exception as e:
+            return f"Error reading file: {e}"
+
+        uses_crlf = b"\r\n" in raw
+        original = raw.decode("utf-8", errors="replace")
+        content = self._normalize_newlines(original)
+        old = self._normalize_newlines(old_text)
+        new = self._normalize_newlines(new_text)
+
+        if old == "":
+            return "Error: old_text is empty. Provide the exact text to replace."
+
+        count = content.count(old)
+        matched_via = "exact"
+
+        if count == 0:
+            # Fallback: line-aligned match tolerant of trailing whitespace and
+            # CRLF/LF drift — the usual cause of "text not found" on Windows.
+            located = self._locate_loose(content, old)
+            if not located:
+                return (
+                    f"Error: Could not find the specified text in {p}. "
+                    f"Read the file first and copy old_text exactly, including "
+                    f"indentation. Include a few surrounding lines to anchor it."
+                )
+            if len(located) > 1 and not replace_all:
+                return (
+                    f"Error: old_text matches {len(located)} places in {p} "
+                    f"(whitespace-insensitive). Add more surrounding context to "
+                    f"make it unique, or pass replace_all=true."
+                )
+            new_content = self._apply_loose(content, located, new, replace_all)
+            n = len(located) if replace_all else 1
+            matched_via = "whitespace-insensitive"
+        else:
+            if count > 1 and not replace_all:
+                return (
+                    f"Error: old_text appears {count} times in {p}. Add more "
+                    f"surrounding context to make it unique, or pass "
+                    f"replace_all=true to replace every occurrence."
+                )
+            new_content = content.replace(old, new, count if replace_all else 1)
+            n = count if replace_all else 1
+
+        if new_content == content:
+            return f"No changes made: old_text and new_text are identical in {p}."
+
+        out_new = new_content.replace("\n", "\r\n") if uses_crlf else new_content
+
+        if not self._request_file_change(p, original, out_new, "Edit"):
+            self.log(f"⛔ File edit rejected by user: {p}")
+            return f"The user rejected the request to edit {p}."
+
+        try:
+            # Write bytes so the line endings we chose are preserved exactly —
+            # write_text() would re-translate \n to the OS default (\r\n on
+            # Windows) and corrupt the endings.
+            p.write_bytes(out_new.encode("utf-8"))
+        except Exception as e:
+            return f"Error writing file: {e}"
+
+        self._notify_file_change(p, original, out_new, "Edit")
+
+        self.log(f"✏️ Edited file: {p} ({matched_via}, {n} replacement(s))")
+        return f"Successfully edited {p} — {n} replacement(s) [{matched_via} match]."
+
+    # ─── Directory Tools ─────────────────────────────────────
+
+    def _tool_list_directory(self, path: str) -> str:
+        p = self._check_path_sandbox(path)
+        if not p.exists():
+            return f"Error: Directory not found: {p}"
+        if not p.is_dir():
+            return f"Error: Path is not a directory: {p}"
+        try:
+            entries = sorted(p.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower()))
+            lines = []
+            for entry in entries:
+                prefix = "📁" if entry.is_dir() else "📄"
+                size = ""
+                if entry.is_file():
+                    try:
+                        s = entry.stat().st_size
+                        size = f" ({s} bytes)"
+                    except OSError:
+                        size = " (size unknown)"
+                lines.append(f"  {prefix} {entry.name}{size}")
+            self.log(f"📂 Listed directory: {p} ({len(entries)} entries)")
+            return f"Directory: {p}\n" + "\n".join(lines) if lines else f"Directory {p} is empty."
+        except Exception as e:
+            return f"Error listing directory: {e}"
+
+    def _tool_create_directory(self, path: str) -> str:
+        p = self._check_path_sandbox(path)
+        try:
+            p.mkdir(parents=True, exist_ok=True)
+            self.log(f"📁 Created directory: {p}")
+            return f"Successfully created directory: {p}"
+        except Exception as e:
+            return f"Error creating directory: {e}"
+
+    def _tool_delete_path(self, path: str) -> str:
+        p = self._check_path_sandbox(path)
+        if not p.exists():
+            return f"Error: Path not found: {p}"
+        try:
+            if p.is_file():
+                try:
+                    old = p.read_text(encoding="utf-8", errors="replace")
+                except Exception:
+                    old = ""
+                p.unlink()
+                self._notify_file_change(p, old, "", "Delete")
+                self.log(f"🗑️ Deleted file: {p}")
+                return f"Successfully deleted file: {p}"
+            elif p.is_dir():
+                shutil.rmtree(p)
+                self.log(f"🗑️ Deleted directory: {p}")
+                return f"Successfully deleted directory: {p}"
+            else:
+                return f"Error: Unknown path type: {p}"
+        except Exception as e:
+            return f"Error deleting path: {e}"
+
+    def _tool_move_path(self, source: str, destination: str) -> str:
+        src = self._check_path_sandbox(source)
+        dst = self._check_path_sandbox(destination)
+        if not src.exists():
+            return f"Error: Source not found: {src}"
+        try:
+            shutil.move(str(src), str(dst))
+            self.log(f"📦 Moved: {src} → {dst}")
+            return f"Successfully moved {src} to {dst}"
+        except Exception as e:
+            return f"Error moving path: {e}"
+
+    # ─── Terminal Tool ───────────────────────────────────────
+
+    def _tool_run_terminal_command(self, command: str, working_directory: str = None,
+                                   timeout_seconds: int = 120) -> str:
+        # Safety check
+        is_safe, message = self._check_command_safety(command)
+        if not is_safe:
+            self.log(f"🚫 Blocked command: {command}")
+            return message
+
+        # The working directory must stay inside the sandbox like every file
+        # path. Checked before prompting so the user is never asked to approve
+        # a command that would be refused anyway.
+        if working_directory:
+            cwd = str(self._check_path_sandbox(working_directory))
+        else:
+            # Web sessions must not change the process-wide cwd: one browser
+            # tab should never affect another session's terminal commands.
+            cwd = str(self._sandbox_root) if self._sandbox_root else os.getcwd()
+
+        # Permission check - ask user before running
+        if not self._auto_approve_commands and self._permission_callback:
+            description = self._get_command_description(command)
+            approved = self._permission_callback(command, description)
+            if not approved:
+                self.log(f"⛔ Command rejected by user: {command}")
+                return "Command was rejected by user. The user chose not to run this command."
+
+        try:
+            timeout_seconds = min(max(10, int(timeout_seconds)), 600)
+        except (TypeError, ValueError):
+            timeout_seconds = 120
+
+        self.log(f"💻 Running command: {command}")
+        try:
+            result = subprocess.run(
+                command,
+                shell=True,
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                cwd=cwd
+            )
+            output = ""
+            if result.stdout:
+                output += f"STDOUT:\n{result.stdout}\n"
+            if result.stderr:
+                output += f"STDERR:\n{result.stderr}\n"
+            output += f"EXIT CODE: {result.returncode}"
+            self.log(f"  ↳ Exit code: {result.returncode}")
+            return output if output.strip() else "Command completed with no output."
+        except subprocess.TimeoutExpired:
+            return (f"Error: Command timed out after {timeout_seconds} seconds. "
+                    f"For long installs/builds, retry with a larger timeout_seconds (max 600).")
+        except Exception as e:
+            return f"Error running command: {e}"
+
+    def _get_command_description(self, command: str) -> str:
+        """Generate a human-readable description of what a command does."""
+        cmd_lower = command.lower().strip()
+        
+        if cmd_lower.startswith('pip install'):
+            return "Install Python packages"
+        elif cmd_lower.startswith('npm install'):
+            return "Install Node.js packages"
+        elif cmd_lower.startswith('git '):
+            return "Run Git version control command"
+        elif cmd_lower.startswith('python ') or cmd_lower.startswith('py '):
+            return "Run Python script"
+        elif cmd_lower.startswith('node '):
+            return "Run Node.js script"
+        elif 'mkdir' in cmd_lower:
+            return "Create directory"
+        elif 'rm ' in cmd_lower or 'del ' in cmd_lower:
+            return "Delete files/folders"
+        elif 'cd ' in cmd_lower:
+            return "Change directory"
+        elif 'ls' in cmd_lower or 'dir' in cmd_lower:
+            return "List directory contents"
+        elif 'cat ' in cmd_lower or 'type ' in cmd_lower:
+            return "Display file contents"
+        elif 'curl ' in cmd_lower or 'wget ' in cmd_lower:
+            return "Download from web"
+        else:
+            return "Execute shell command"
+
+    def set_auto_approve(self, enabled: bool):
+        """Enable or disable auto-approval of commands."""
+        self._auto_approve_commands = enabled
+        self.log(f"🔧 Auto-approve commands: {'ON' if enabled else 'OFF'}")
+
+    def set_auto_approve_files(self, enabled: bool):
+        """Enable or disable auto-approval of file changes."""
+        self._auto_approve_files = enabled
+        self.log(f"🔧 Auto-approve file changes: {'ON' if enabled else 'OFF'}")
+
+    # ─── Search Tools ────────────────────────────────────────
+
+    def _tool_search_files(self, directory: str, pattern: str) -> str:
+        p = self._check_path_sandbox(directory)
+        if not p.exists():
+            return f"Error: Directory not found: {p}"
+        try:
+            matches = list(p.rglob(pattern))
+            self.log(f"🔍 Searched for '{pattern}' in {p}: {len(matches)} results")
+            if not matches:
+                return f"No files matching '{pattern}' found in {p}"
+            lines = [str(m.relative_to(p)) for m in matches[:100]]
+            result = f"Found {len(matches)} matches:\n" + "\n".join(lines)
+            if len(matches) > 100:
+                result += f"\n... and {len(matches) - 100} more."
+            return result
+        except Exception as e:
+            return f"Error searching files: {e}"
+
+    def _tool_search_in_files(self, directory: str, query: str, file_pattern: str = "*") -> str:
+        p = self._check_path_sandbox(directory)
+        if not p.exists():
+            return f"Error: Directory not found: {p}"
+        try:
+            # The tool is documented as accepting a regex; honor that. If the
+            # query isn't a valid regex, fall back to a literal substring match
+            # so a stray '(' never turns into zero results.
+            try:
+                rx = re.compile(query, re.IGNORECASE)
+                matcher = lambda line: rx.search(line)
+            except re.error:
+                q = query.lower()
+                matcher = lambda line: q in line.lower()
+
+            results = []
+            for fpath in p.rglob(file_pattern):
+                if not fpath.is_file():
+                    continue
+                try:
+                    text = fpath.read_text(encoding="utf-8", errors="ignore")
+                    for i, line in enumerate(text.splitlines(), 1):
+                        if matcher(line):
+                            results.append(f"  {fpath.relative_to(p)}:{i}: {line.strip()}")
+                except (OSError, UnicodeDecodeError) as e:
+                    # Skip files that can't be read, but don't swallow all exceptions
+                    continue
+                if len(results) >= 100:
+                    break
+            self.log(f"🔎 Searched for '{query}' in {p}: {len(results)} matches")
+            if not results:
+                return f"No matches for '{query}' in {p}"
+            return f"Found {len(results)} matches:\n" + "\n".join(results[:100])
+        except Exception as e:
+            return f"Error searching in files: {e}"
+
+    # ─── Info Tool ───────────────────────────────────────────
+
+    def _tool_get_file_info(self, path: str) -> str:
+        p = self._check_path_sandbox(path)
+        if not p.exists():
+            return f"Error: Path not found: {p}"
+        try:
+            stat = p.stat()
+            info = {
+                "path": str(p),
+                "type": "directory" if p.is_dir() else "file",
+                "size_bytes": stat.st_size,
+                "modified": datetime.datetime.fromtimestamp(stat.st_mtime).isoformat(),
+                "created": datetime.datetime.fromtimestamp(stat.st_ctime).isoformat(),
+            }
+            if p.is_file():
+                info["extension"] = p.suffix
+            self.log(f"ℹ️ File info: {p}")
+            return json.dumps(info, indent=2)
+        except Exception as e:
+            return f"Error getting file info: {e}"
+
+    # ─── Python Runner with Auto-Fix Support ─────────────────
+
+    def _tool_run_python_and_fix(self, script_path: str, args: str = "", auto_fix: bool = True) -> str:
+        """Run a Python script and return structured error info if it fails."""
+        p = self._check_path_sandbox(script_path)
+        if not p.exists():
+            return f"Error: Script not found: {p}"
+        if not p.suffix == ".py":
+            return f"Error: Not a Python file: {p}"
+
+        cmd = f"python \"{p}\""
+        if args:
+            cmd += f" {args}"
+
+        # Same permission gate as run_terminal_command — running a script is
+        # executing code, so it must not silently bypass user approval.
+        if not self._auto_approve_commands and self._permission_callback:
+            approved = self._permission_callback(cmd, f"Run Python script {p.name}")
+            if not approved:
+                self.log(f"⛔ Script run rejected by user: {cmd}")
+                return "Command was rejected by user. The user chose not to run this script."
+
+        self.log(f"🐍 Running Python: {cmd}")
+        try:
+            result = subprocess.run(
+                cmd,
+                shell=True,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                cwd=str(p.parent)
+            )
+
+            output = ""
+            if result.stdout:
+                output += f"STDOUT:\n{result.stdout}\n"
+            
+            if result.returncode != 0 and result.stderr:
+                # Parse the error for structured output
+                error_info = self._parse_python_error(result.stderr)
+                output += f"STDERR:\n{result.stderr}\n"
+                output += f"\n--- ERROR ANALYSIS ---\n"
+                output += json.dumps(error_info, indent=2)
+                output += f"\n\nTo fix this error, read the file '{error_info.get('file', 'unknown')}' "
+                output += f"around line {error_info.get('line', 'unknown')} and correct the issue."
+                self.log(f"  ❌ Error in {error_info.get('file', 'unknown')}:{error_info.get('line', '?')}")
+            elif result.stderr:
+                output += f"STDERR:\n{result.stderr}\n"
+            
+            output += f"\nEXIT CODE: {result.returncode}"
+            
+            if result.returncode == 0:
+                self.log(f"  ✅ Script ran successfully")
+            
+            return output if output.strip() else "Script completed with no output."
+            
+        except subprocess.TimeoutExpired:
+            return "Error: Script timed out after 120 seconds."
+        except Exception as e:
+            return f"Error running script: {e}"
+
+    def _parse_python_error(self, stderr: str) -> dict:
+        """Parse a Python traceback to extract file, line, error type, and message."""
+        info = {
+            "file": None,
+            "line": None,
+            "error_type": None,
+            "message": None,
+            "context": None
+        }
+
+        lines = stderr.strip().split('\n')
+        
+        # Find the last "File" line (usually the most relevant)
+        file_pattern = r'File "([^"]+)", line (\d+)'
+        for line in reversed(lines):
+            match = re.search(file_pattern, line)
+            if match:
+                info["file"] = match.group(1)
+                info["line"] = int(match.group(2))
+                break
+
+        # Find the error type and message (usually the last line)
+        for line in reversed(lines):
+            # Match patterns like "TypeError: ..." or "SyntaxError: ..."
+            error_match = re.match(r'^(\w+Error|\w+Exception|KeyboardInterrupt): (.+)$', line)
+            if error_match:
+                info["error_type"] = error_match.group(1)
+                info["message"] = error_match.group(2)
+                break
+            # Also match "SyntaxError: invalid syntax" without colon in message
+            simple_match = re.match(r'^(\w+Error|\w+Exception):\s*(.*)$', line)
+            if simple_match:
+                info["error_type"] = simple_match.group(1)
+                info["message"] = simple_match.group(2) or "No details"
+                break
+
+        # Get context (the line of code that caused the error)
+        for i, line in enumerate(lines):
+            if line.strip().startswith('^'):  # Caret pointing to error
+                if i > 0:
+                    info["context"] = lines[i-1].strip()
+                break
+
+        return info
+
+    def _tool_analyze_error(self, error_text: str) -> str:
+        """Analyze an error message and return structured information."""
+        self.log("🔍 Analyzing error...")
+        
+        info = self._parse_python_error(error_text)
+        
+        # Add suggestions based on error type
+        suggestions = {
+            "SyntaxError": "Check for missing colons, brackets, quotes, or indentation issues.",
+            "IndentationError": "Check that indentation is consistent (use 4 spaces, no tabs).",
+            "NameError": "The variable/function is not defined. Check spelling or add an import.",
+            "ImportError": "The module could not be imported. Check if it's installed or spelled correctly.",
+            "ModuleNotFoundError": "Install the missing module with pip: pip install <module_name>",
+            "TypeError": "Check function arguments - wrong type or number of arguments.",
+            "AttributeError": "The object doesn't have this attribute/method. Check the object type.",
+            "KeyError": "The key doesn't exist in the dictionary. Check available keys.",
+            "IndexError": "List index out of range. Check the list length.",
+            "ValueError": "Invalid value passed. Check the expected format/type.",
+            "FileNotFoundError": "The file path doesn't exist. Check the path is correct.",
+        }
+        
+        if info["error_type"] in suggestions:
+            info["suggestion"] = suggestions[info["error_type"]]
+        
+        result = json.dumps(info, indent=2)
+        self.log(f"  📋 {info.get('error_type', 'Unknown')}: {info.get('message', 'No message')}")
+        return result
+
+    # ─── Web Search Tools ────────────────────────────────────
+
+    def _tool_web_search(self, query: str, num_results: int = 5) -> str:
+        """Search public web endpoints without requiring a search API key."""
+        self.log(f"🌐 Web search: {query}")
+        query = str(query or "").strip()
+        if not query:
+            return "Error searching web: query cannot be empty"
+
+        try:
+            num_results = min(max(1, int(num_results)), 10)
+        except (TypeError, ValueError):
+            num_results = 5
+
+        failures = []
+        providers = (
+            ("DuckDuckGo", self._search_duckduckgo),
+            ("Bing RSS", self._search_bing_rss),
+        )
+        for provider_name, search in providers:
+            try:
+                results = search(query, num_results)
+            except (urllib.error.URLError, urllib.error.HTTPError, ET.ParseError, ValueError) as exc:
+                failures.append(f"{provider_name}: {exc}")
+                continue
+            except Exception as exc:
+                failures.append(f"{provider_name}: {type(exc).__name__}")
+                continue
+
+            if not results:
+                failures.append(f"{provider_name}: no parseable results")
+                continue
+
+            output = f"Web search results for: {query}\nSource: {provider_name}\n\n"
+            for i, result in enumerate(results, 1):
+                output += f"{i}. {result['title']}\n"
+                output += f"   URL: {result['url']}\n"
+                output += f"   {result['snippet']}\n\n"
+
+            self.log(f"  ↳ Found {len(results)} results via {provider_name}")
+            return output
+
+        detail = "; ".join(failures)
+        return f"Error searching web: all providers failed ({detail})"
+
+    @staticmethod
+    def _browser_headers(accept: str = "text/html") -> dict:
+        return {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/124.0 Safari/537.36"
+            ),
+            "Accept": accept,
+            "Accept-Language": "en-US,en;q=0.9",
+            "Cache-Control": "no-cache",
+        }
+
+    def _search_duckduckgo(self, query: str, max_results: int) -> list:
+        """Query DuckDuckGo's HTML endpoint and parse its current layouts."""
+        payload = urllib.parse.urlencode({"q": query}).encode("utf-8")
+        headers = self._browser_headers()
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+        headers["Origin"] = "https://html.duckduckgo.com"
+        headers["Referer"] = "https://html.duckduckgo.com/"
+        request = urllib.request.Request(
+            "https://html.duckduckgo.com/html/",
+            data=payload,
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=15) as response:
+            page = response.read(2_000_000).decode("utf-8", errors="replace")
+
+        lowered = page.lower()
+        block_markers = (
+            "anomaly-modal",
+            "bots use duckduckgo",
+            "challenge-form",
+            "captcha",
+        )
+        if any(marker in lowered for marker in block_markers):
+            raise ValueError("automated request was blocked")
+        return self._parse_ddg_results(page, max_results)
+
+    def _search_bing_rss(self, query: str, max_results: int) -> list:
+        """Use Bing's RSS representation as a stable no-key fallback."""
+        encoded_query = urllib.parse.quote_plus(query)
+        request = urllib.request.Request(
+            f"https://www.bing.com/search?format=rss&q={encoded_query}",
+            headers=self._browser_headers("application/rss+xml, application/xml, text/xml"),
+        )
+        with urllib.request.urlopen(request, timeout=15) as response:
+            document = response.read(2_000_000)
+
+        root = ET.fromstring(document)
+        results = []
+        for item in root.findall(".//item"):
+            title = " ".join((item.findtext("title") or "").split())
+            url = (item.findtext("link") or "").strip()
+            description = item.findtext("description") or ""
+            snippet_parser = SimpleHTMLTextExtractor()
+            snippet_parser.feed(html_lib.unescape(description))
+            snippet = " ".join(snippet_parser.get_text().split())
+            if title and url.startswith(("http://", "https://")):
+                results.append({
+                    "title": title,
+                    "url": url,
+                    "snippet": snippet[:300] or "No description available",
+                })
+            if len(results) >= max_results:
+                break
+        return results
+
+    def _parse_ddg_results(self, html: str, max_results: int) -> list:
+        """Parse DuckDuckGo HTML without depending on exact tag nesting."""
+        parser = DuckDuckGoResultParser()
+        parser.feed(html)
+        results = []
+
+        for i, (url, title) in enumerate(parser.links):
+            if url.startswith("//"):
+                url = "https:" + url
+            parsed_url = urllib.parse.urlparse(url)
+            redirect_target = urllib.parse.parse_qs(parsed_url.query).get("uddg")
+            if redirect_target:
+                url = redirect_target[0]
+            if not url.startswith(("http://", "https://")):
+                continue
+
+            snippet = parser.snippets[i] if i < len(parser.snippets) else ""
+            results.append({
+                "title": " ".join(title.split()),
+                "url": url,
+                "snippet": " ".join(snippet.split())[:300] or "No description available",
+            })
+            if len(results) >= max_results:
+                break
+
+        return results
+
+    def _tool_fetch_webpage(self, url: str) -> str:
+        """Fetch and extract text content from a webpage."""
+        self.log(f"📄 Fetching: {url}")
+        
+        try:
+            # Validate URL
+            if not url.startswith(('http://', 'https://')):
+                url = 'https://' + url
+            
+            # Create SSL context
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            
+            req = urllib.request.Request(url, headers={
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            })
+            
+            with urllib.request.urlopen(req, timeout=20, context=ctx) as response:
+                content_type = response.headers.get('Content-Type', '')
+                if 'text/html' not in content_type and 'text/plain' not in content_type:
+                    return f"Error: URL does not point to text content (got {content_type})"
+                
+                html = response.read().decode('utf-8', errors='ignore')
+            
+            # Extract text using simple HTML parser
+            parser = SimpleHTMLTextExtractor()
+            parser.feed(html)
+            text = parser.get_text()
+            
+            # Limit output size
+            if len(text) > 8000:
+                text = text[:8000] + "\n\n... (content truncated)"
+            
+            self.log(f"  ↳ Fetched {len(text)} chars")
+            return f"Content from {url}:\n\n{text}"
+            
+        except urllib.error.HTTPError as e:
+            return f"HTTP Error {e.code}: {e.reason}"
+        except urllib.error.URLError as e:
+            return f"URL Error: {e.reason}"
+        except Exception as e:
+            return f"Error fetching webpage: {e}"
+
+    # ─── VBA / Office Automation Tools ───────────────────────
+    # Read macros from workbooks (olevba), and inject + run them via Excel COM
+    # (pywin32) so the agent can execute a macro, catch the runtime error, and
+    # auto-fix — the VBA equivalent of run_python_and_fix. Windows + Excel only.
+
+    _MACRO_SUFFIXES = {".xlsm", ".xlsb", ".xls", ".xlam", ".docm", ".dotm", ".pptm"}
+
+    # Common VBA runtime errors → targeted fix hints (Err.Number as string).
+    VBA_ERROR_HINTS = {
+        "5": "Invalid procedure call or argument — check the arguments passed.",
+        "6": "Overflow — value too large for its type. Use Long instead of Integer.",
+        "9": "Subscript out of range — a sheet/range name or array index does not exist. Verify names and bounds (VBA arrays are 1-based by default).",
+        "11": "Division by zero — guard the denominator before dividing.",
+        "13": "Type mismatch — incompatible types assigned. Check Dim types and conversions (CLng/CStr/CDbl).",
+        "53": "File not found — verify the path and that the file exists.",
+        "70": "Permission denied — the file/resource is open elsewhere or read-only.",
+        "91": "Object variable or With block variable not set — you used an object before 'Set obj = ...'.",
+        "424": "Object required — expected an object; likely a typo or a missing Set.",
+        "438": "Object doesn't support this property or method — wrong member name for that object type.",
+        "1004": "Application-defined or object-defined error — usually a bad Range/Sheets(...) reference, a protected sheet, or an invalid name.",
+    }
+
+    def _approve_action(self, command: str, description: str) -> bool:
+        """Permission gate for actions that execute/modify (COM, macros)."""
+        if self._auto_approve_commands or not self._permission_callback:
+            return True
+        return bool(self._permission_callback(command, description))
+
+    @staticmethod
+    def _com_error_text(exc: Exception) -> str:
+        """Extract a readable message (and VBA error number if present) from a
+        pywin32 com_error or generic exception."""
+        parts = []
+        num = None
+        args = getattr(exc, "args", ()) or ()
+        for a in args:
+            if isinstance(a, tuple):
+                for item in a:
+                    if isinstance(item, str) and item.strip():
+                        parts.append(item.strip())
+            elif isinstance(a, str) and a.strip():
+                parts.append(a.strip())
+            elif isinstance(a, int):
+                num = a
+        text = " | ".join(dict.fromkeys(parts)) or str(exc)
+        m = re.search(r"\b(\d{1,5})\b", text)
+        if m and m.group(1) in MCPToolExecutor.VBA_ERROR_HINTS:
+            num = m.group(1)
+        return text, (str(num) if num is not None else None)
+
+    def _tool_read_vba(self, path: str) -> str:
+        """Extract VBA source (modules/classes/forms) from an Office workbook."""
+        p = self._check_path_sandbox(path)
+        if not p.exists():
+            return f"Error: File not found: {p}"
+        try:
+            from oletools.olevba import VBA_Parser
+        except ImportError:
+            return ("Error: 'oletools' is not installed. Run: pip install oletools "
+                    "(needed to read VBA from Office files).")
+        try:
+            parser = VBA_Parser(str(p))
+            if not parser.detect_vba_macros():
+                parser.close()
+                return f"No VBA macros found in {p}."
+            chunks = []
+            for (_fn, stream_path, vba_filename, vba_code) in parser.extract_macros():
+                code = (vba_code or "").strip()
+                if not code:
+                    continue
+                chunks.append(
+                    f"' ===== Module: {vba_filename} (stream: {stream_path}) =====\n{code}"
+                )
+            parser.close()
+            if not chunks:
+                return f"No VBA code extracted from {p}."
+            body = "\n\n".join(chunks)
+            self.log(f"📗 Extracted VBA from {p} ({len(chunks)} module(s))")
+            if len(body) > 20000:
+                body = body[:20000] + "\n\n... (VBA output truncated)"
+            return f"VBA modules in {p}:\n\n{body}"
+        except Exception as e:
+            return f"Error extracting VBA: {e}"
+
+    def _com_excel(self):
+        """Start a hidden Excel instance on the current (worker) thread. Returns
+        (excel, pythoncom) or raises with an install hint. COM must be
+        initialised per-thread — the agent loop runs off the main thread."""
+        try:
+            import pythoncom
+            import win32com.client
+        except ImportError:
+            raise RuntimeError(
+                "pywin32 is not installed. Run: pip install pywin32 "
+                "(Windows with Excel installed is required for macro execution)."
+            )
+        pythoncom.CoInitialize()
+        excel = win32com.client.DispatchEx("Excel.Application")
+        excel.Visible = False
+        excel.DisplayAlerts = False
+        return excel, pythoncom
+
+    def _tool_import_vba_module(self, workbook_path: str, module_path: str = None,
+                                code: str = None, module_name: str = None,
+                                save: bool = True) -> str:
+        """Import a .bas/.cls module (from a file or raw code) into a workbook."""
+        wb_path = self._check_path_sandbox(workbook_path)
+        if not wb_path.exists():
+            return f"Error: Workbook not found: {wb_path}"
+        if wb_path.suffix.lower() not in self._MACRO_SUFFIXES:
+            return (f"Error: {wb_path.name} is not macro-enabled. Save it as .xlsm "
+                    f"before importing VBA.")
+        if not module_path and not code:
+            return "Error: provide either module_path (a .bas/.cls file) or code."
+
+        import tempfile
+        tmp_created = None
+        try:
+            if module_path:
+                src = self._check_path_sandbox(module_path)
+                if not src.exists():
+                    return f"Error: Module file not found: {src}"
+                import_file = str(src)
+            else:
+                header = ""
+                if module_name and "Attribute VB_Name" not in code:
+                    header = f'Attribute VB_Name = "{module_name}"\n'
+                fd, tmp = tempfile.mkstemp(suffix=".bas")
+                os.close(fd)
+                with open(tmp, "w", encoding="utf-8") as f:
+                    f.write(header + code)
+                import_file = tmp
+                tmp_created = tmp
+
+            if not self._approve_action(
+                f"Import VBA into {wb_path.name}",
+                f"Inject a VBA module into {wb_path.name} via Excel COM",
+            ):
+                return f"The user rejected importing VBA into {wb_path}."
+
+            excel = pythoncom = wb = None
+            try:
+                excel, pythoncom = self._com_excel()
+                wb = excel.Workbooks.Open(str(wb_path))
+                try:
+                    proj = wb.VBProject
+                except Exception:
+                    return ("Error: Cannot access the VBA project. Enable Excel > "
+                            "File > Options > Trust Center > Trust Center Settings > "
+                            "Macro Settings > 'Trust access to the VBA project object "
+                            "model', then retry.")
+                proj.VBComponents.Import(import_file)
+                if save:
+                    wb.Save()
+                self.log(f"📥 Imported VBA module into {wb_path.name}")
+                return f"Successfully imported VBA module into {wb_path.name}."
+            finally:
+                if wb is not None:
+                    try:
+                        wb.Close(SaveChanges=save)
+                    except Exception:
+                        pass
+                if excel is not None:
+                    try:
+                        excel.Quit()
+                    except Exception:
+                        pass
+                if pythoncom is not None:
+                    pythoncom.CoUninitialize()
+        except RuntimeError as e:
+            return f"Error: {e}"
+        except Exception as e:
+            return f"Error importing VBA: {e}"
+        finally:
+            if tmp_created:
+                try:
+                    os.remove(tmp_created)
+                except OSError:
+                    pass
+
+    def _tool_run_excel_macro(self, workbook_path: str, macro_name: str,
+                              save: bool = False) -> str:
+        """Open a workbook, run a macro, and capture its result or VBA error.
+        For Function macros the return value is captured; for Subs, success is
+        reported. On a runtime error, the Err info + a fix hint are returned."""
+        wb_path = self._check_path_sandbox(workbook_path)
+        if not wb_path.exists():
+            return f"Error: Workbook not found: {wb_path}"
+
+        if not self._approve_action(
+            f"Run macro {macro_name} in {wb_path.name}",
+            f"Execute VBA macro '{macro_name}' in {wb_path.name} via Excel COM",
+        ):
+            return f"The user rejected running macro '{macro_name}'."
+
+        self.log(f"🧩 Running VBA macro: {macro_name} in {wb_path.name}")
+        excel = pythoncom = wb = None
+        try:
+            excel, pythoncom = self._com_excel()
+            wb = excel.Workbooks.Open(str(wb_path))
+            ref = macro_name if "!" in macro_name else f"'{wb.Name}'!{macro_name}"
+            try:
+                result = excel.Application.Run(ref)
+            except Exception as run_exc:
+                text, num = self._com_error_text(run_exc)
+                out = f"❌ Macro '{macro_name}' raised a runtime error.\nDetails: {text}"
+                if num and num in self.VBA_ERROR_HINTS:
+                    out += f"\nErr.Number {num}: {self.VBA_ERROR_HINTS[num]}"
+                out += ("\n\nTo fix: read the module source, correct the offending "
+                        "line, re-import with import_vba_module, then re-run.")
+                self.log(f"  ❌ VBA error: {text}")
+                return out
+            if save:
+                wb.Save()
+            self.log("  ✅ Macro completed")
+            if result is None:
+                return f"✅ Macro '{macro_name}' ran successfully (no return value)."
+            return f"✅ Macro '{macro_name}' returned: {result!r}"
+        except RuntimeError as e:
+            return f"Error: {e}"
+        except Exception as e:
+            text, num = self._com_error_text(e)
+            hint = f"\nErr.Number {num}: {self.VBA_ERROR_HINTS[num]}" if num in self.VBA_ERROR_HINTS else ""
+            return f"Error running macro: {text}{hint}"
+        finally:
+            if wb is not None:
+                try:
+                    wb.Close(SaveChanges=save)
+                except Exception:
+                    pass
+            if excel is not None:
+                try:
+                    excel.Quit()
+                except Exception:
+                    pass
+            if pythoncom is not None:
+                pythoncom.CoUninitialize()

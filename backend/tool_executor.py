@@ -9,9 +9,11 @@ import subprocess
 import shutil
 import datetime
 import re
+import html as html_lib
+import urllib.error
 import urllib.request
 import urllib.parse
-import ssl
+import xml.etree.ElementTree as ET
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Optional, Callable
@@ -77,6 +79,62 @@ class SimpleHTMLTextExtractor(HTMLParser):
     
     def get_text(self):
         return ''.join(self.text_parts).strip()
+
+
+class DuckDuckGoResultParser(HTMLParser):
+    """Extract result links and snippets from DuckDuckGo HTML/Lite pages."""
+
+    _LINK_CLASSES = {"result__a", "result-link"}
+    _SNIPPET_CLASSES = {"result__snippet", "result-snippet"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.links = []
+        self.snippets = []
+        self._link = None
+        self._link_depth = 0
+        self._snippet_parts = None
+        self._snippet_depth = 0
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        classes = set(attrs.get("class", "").split())
+
+        if self._link_depth:
+            self._link_depth += 1
+        elif tag == "a" and classes.intersection(self._LINK_CLASSES):
+            self._link = {"url": attrs.get("href", ""), "parts": []}
+            self._link_depth = 1
+
+        if self._snippet_depth:
+            self._snippet_depth += 1
+        elif classes.intersection(self._SNIPPET_CLASSES):
+            self._snippet_parts = []
+            self._snippet_depth = 1
+
+    def handle_endtag(self, tag):
+        if self._link_depth:
+            self._link_depth -= 1
+            if self._link_depth == 0 and self._link is not None:
+                title = " ".join(self._link["parts"]).strip()
+                if title and self._link["url"]:
+                    self.links.append((self._link["url"], title))
+                self._link = None
+
+        if self._snippet_depth:
+            self._snippet_depth -= 1
+            if self._snippet_depth == 0 and self._snippet_parts is not None:
+                self.snippets.append(" ".join(self._snippet_parts).strip())
+                self._snippet_parts = None
+
+    def handle_data(self, data):
+        text = " ".join(data.split())
+        if not text:
+            return
+        if self._link is not None:
+            self._link["parts"].append(text)
+        if self._snippet_parts is not None:
+            self._snippet_parts.append(text)
 
 
 class MCPToolExecutor:
@@ -753,74 +811,142 @@ class MCPToolExecutor:
     # ─── Web Search Tools ────────────────────────────────────
 
     def _tool_web_search(self, query: str, num_results: int = 5) -> str:
-        """Search the web using DuckDuckGo (no API key required)."""
+        """Search public web endpoints without requiring a search API key."""
         self.log(f"🌐 Web search: {query}")
-        
-        num_results = min(max(1, num_results), 10)
-        
+        query = str(query or "").strip()
+        if not query:
+            return "Error searching web: query cannot be empty"
+
         try:
-            # Use DuckDuckGo HTML search (no API needed)
-            encoded_query = urllib.parse.quote(query)
-            url = f"https://html.duckduckgo.com/html/?q={encoded_query}"
-            
-            # Create SSL context that doesn't verify (for simplicity)
-            ctx = ssl.create_default_context()
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
-            
-            req = urllib.request.Request(url, headers={
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-            })
-            
-            with urllib.request.urlopen(req, timeout=15, context=ctx) as response:
-                html = response.read().decode('utf-8', errors='ignore')
-            
-            # Parse search results from DuckDuckGo HTML
-            results = self._parse_ddg_results(html, num_results)
-            
+            num_results = min(max(1, int(num_results)), 10)
+        except (TypeError, ValueError):
+            num_results = 5
+
+        failures = []
+        providers = (
+            ("DuckDuckGo", self._search_duckduckgo),
+            ("Bing RSS", self._search_bing_rss),
+        )
+        for provider_name, search in providers:
+            try:
+                results = search(query, num_results)
+            except (urllib.error.URLError, urllib.error.HTTPError, ET.ParseError, ValueError) as exc:
+                failures.append(f"{provider_name}: {exc}")
+                continue
+            except Exception as exc:
+                failures.append(f"{provider_name}: {type(exc).__name__}")
+                continue
+
             if not results:
-                return f"No results found for: {query}"
-            
-            output = f"Web search results for: {query}\n\n"
-            for i, r in enumerate(results, 1):
-                output += f"{i}. {r['title']}\n"
-                output += f"   URL: {r['url']}\n"
-                output += f"   {r['snippet']}\n\n"
-            
-            self.log(f"  ↳ Found {len(results)} results")
+                failures.append(f"{provider_name}: no parseable results")
+                continue
+
+            output = f"Web search results for: {query}\nSource: {provider_name}\n\n"
+            for i, result in enumerate(results, 1):
+                output += f"{i}. {result['title']}\n"
+                output += f"   URL: {result['url']}\n"
+                output += f"   {result['snippet']}\n\n"
+
+            self.log(f"  ↳ Found {len(results)} results via {provider_name}")
             return output
-            
-        except Exception as e:
-            return f"Error searching web: {e}"
+
+        detail = "; ".join(failures)
+        return f"Error searching web: all providers failed ({detail})"
+
+    @staticmethod
+    def _browser_headers(accept: str = "text/html") -> dict:
+        return {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/124.0 Safari/537.36"
+            ),
+            "Accept": accept,
+            "Accept-Language": "en-US,en;q=0.9",
+            "Cache-Control": "no-cache",
+        }
+
+    def _search_duckduckgo(self, query: str, max_results: int) -> list:
+        """Query DuckDuckGo's HTML endpoint and parse its current layouts."""
+        payload = urllib.parse.urlencode({"q": query}).encode("utf-8")
+        headers = self._browser_headers()
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+        headers["Origin"] = "https://html.duckduckgo.com"
+        headers["Referer"] = "https://html.duckduckgo.com/"
+        request = urllib.request.Request(
+            "https://html.duckduckgo.com/html/",
+            data=payload,
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=15) as response:
+            page = response.read(2_000_000).decode("utf-8", errors="replace")
+
+        lowered = page.lower()
+        block_markers = (
+            "anomaly-modal",
+            "bots use duckduckgo",
+            "challenge-form",
+            "captcha",
+        )
+        if any(marker in lowered for marker in block_markers):
+            raise ValueError("automated request was blocked")
+        return self._parse_ddg_results(page, max_results)
+
+    def _search_bing_rss(self, query: str, max_results: int) -> list:
+        """Use Bing's RSS representation as a stable no-key fallback."""
+        encoded_query = urllib.parse.quote_plus(query)
+        request = urllib.request.Request(
+            f"https://www.bing.com/search?format=rss&q={encoded_query}",
+            headers=self._browser_headers("application/rss+xml, application/xml, text/xml"),
+        )
+        with urllib.request.urlopen(request, timeout=15) as response:
+            document = response.read(2_000_000)
+
+        root = ET.fromstring(document)
+        results = []
+        for item in root.findall(".//item"):
+            title = " ".join((item.findtext("title") or "").split())
+            url = (item.findtext("link") or "").strip()
+            description = item.findtext("description") or ""
+            snippet_parser = SimpleHTMLTextExtractor()
+            snippet_parser.feed(html_lib.unescape(description))
+            snippet = " ".join(snippet_parser.get_text().split())
+            if title and url.startswith(("http://", "https://")):
+                results.append({
+                    "title": title,
+                    "url": url,
+                    "snippet": snippet[:300] or "No description available",
+                })
+            if len(results) >= max_results:
+                break
+        return results
 
     def _parse_ddg_results(self, html: str, max_results: int) -> list:
-        """Parse DuckDuckGo HTML search results."""
+        """Parse DuckDuckGo HTML without depending on exact tag nesting."""
+        parser = DuckDuckGoResultParser()
+        parser.feed(html)
         results = []
-        
-        # Find result blocks - look for result__a class (links)
-        link_pattern = r'<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]*)"[^>]*>([^<]*)</a>'
-        snippet_pattern = r'<a[^>]*class="[^"]*result__snippet[^"]*"[^>]*>([^<]*(?:<[^>]*>[^<]*</[^>]*>)*[^<]*)</a>'
-        
-        links = re.findall(link_pattern, html, re.IGNORECASE)
-        snippets = re.findall(snippet_pattern, html, re.IGNORECASE)
-        
-        for i, (url, title) in enumerate(links[:max_results]):
-            snippet = snippets[i] if i < len(snippets) else ""
-            # Clean HTML tags from snippet
-            snippet = re.sub(r'<[^>]+>', '', snippet).strip()
-            
-            # DuckDuckGo uses redirect URLs, try to extract actual URL
-            if 'uddg=' in url:
-                actual_url = re.search(r'uddg=([^&]+)', url)
-                if actual_url:
-                    url = urllib.parse.unquote(actual_url.group(1))
-            
+
+        for i, (url, title) in enumerate(parser.links):
+            if url.startswith("//"):
+                url = "https:" + url
+            parsed_url = urllib.parse.urlparse(url)
+            redirect_target = urllib.parse.parse_qs(parsed_url.query).get("uddg")
+            if redirect_target:
+                url = redirect_target[0]
+            if not url.startswith(("http://", "https://")):
+                continue
+
+            snippet = parser.snippets[i] if i < len(parser.snippets) else ""
             results.append({
-                'title': title.strip(),
-                'url': url,
-                'snippet': snippet[:300] if snippet else "No description available"
+                "title": " ".join(title.split()),
+                "url": url,
+                "snippet": " ".join(snippet.split())[:300] or "No description available",
             })
-        
+            if len(results) >= max_results:
+                break
+
         return results
 
     def _tool_fetch_webpage(self, url: str) -> str:

@@ -1,6 +1,7 @@
 # Secrets — never commit (encrypted, but extractable; see OWNER-README)
 sealed-credentials.json
 .env
+AWS/.data/
 
 # Conversation logs / local data
 0.json
@@ -21,3 +22,5 @@ node_modules/
 # Python
 __pycache__/
 *.pyc
+.pytest_cache/
+pytest-cache-files-*/

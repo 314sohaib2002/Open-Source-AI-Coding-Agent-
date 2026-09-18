@@ -5,7 +5,6 @@ with MCP-like tool integration, terminal access, and file management.
 
 Usage:
     pip install anthropic
-    pip install python-dotenv   # optional, for robust .env parsing
     python GUI.py
 """
 

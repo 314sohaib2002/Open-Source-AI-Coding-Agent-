@@ -42,7 +42,7 @@ def check_and_install_pyinstaller():
 
 def check_dependencies():
     """Check and install required dependencies."""
-    dependencies = ['anthropic', 'python-dotenv']
+    dependencies = ['anthropic']
     missing = []
     
     for dep in dependencies:
@@ -143,7 +143,6 @@ def build_executable():
             "--hidden-import", "certifi",
             "--hidden-import", "pydantic",
             "--hidden-import", "pydantic_core",
-            "--hidden-import", "dotenv",
             "--hidden-import", "backend",
             "--hidden-import", "backend.mcp_tools",
             "--hidden-import", "backend.tool_executor",
@@ -179,8 +178,7 @@ def build_executable():
             print("\n💡 Tips:")
             print("   - Double-click the .exe to run the application")
             print("   - You can move the .exe anywhere on your system")
-            print("   - Create a .env file in the same folder as the .exe")
-            print("     with ANTHROPIC_API_KEY=your-key for auto-loading")
+            print("   - API credentials are embedded in the executable")
             return True
         else:
             print("✗ Build completed but executable not found")
@@ -196,8 +194,8 @@ def main():
     print("🤖 AI Coding Agent - Executable Builder")
     print("="*60 + "\n")
     
-    # Build from the project root (this script lives in backend/)
-    project_root = Path(__file__).resolve().parent.parent
+    # Build from the project root (this script lives beside GUI.py).
+    project_root = Path(__file__).resolve().parent
     os.chdir(project_root)
     print(f"📁 Working directory: {project_root}")
     

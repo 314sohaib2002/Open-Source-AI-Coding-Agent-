@@ -3,7 +3,7 @@
 
 # Core — required
 anthropic>=0.40.0          # Claude API client (streaming, tool use, prompt caching)
-python-dotenv>=1.0.0       # loads ANTHROPIC_API_KEY / ANTHROPIC_ENDPOINT from .env
+httpx>=0.27.0              # custom verified TLS client for enterprise/system CAs
 
 # VBA / Excel support — optional (features degrade gracefully if missing)
 oletools>=0.60             # read_vba: extract VBA macros from .xlsm/.xlsb/.docm

@@ -23,6 +23,13 @@ DEFAULT_BEDROCK_MODEL = os.getenv(
 
 _REGION_RE = re.compile(r"^[a-z]{2}(?:-gov)?-[a-z0-9-]+-\d$")
 
+# Bedrock on-demand capacity throttles (429 ThrottlingException) under load, and
+# an agent turn with a large max_tokens can generate for several minutes. The
+# SDK defaults (connect 5 s, read 600 s, 2 retries) are raised so a slow first
+# token or a transient throttle costs a retry instead of the whole turn.
+_CLIENT_TIMEOUT = anthropic.Timeout(connect=10.0, read=900.0, write=120.0, pool=900.0)
+_CLIENT_MAX_RETRIES = 4
+
 
 @dataclass(frozen=True)
 class BedrockCredentials:
@@ -66,7 +73,11 @@ class BedrockCredentials:
 def create_bedrock_client(credentials: BedrockCredentials) -> anthropic.AnthropicBedrock:
     """Create an Anthropic Bedrock client from already-validated values."""
     credentials.validate()
-    return anthropic.AnthropicBedrock(**credentials.client_kwargs())
+    return anthropic.AnthropicBedrock(
+        **credentials.client_kwargs(),
+        timeout=_CLIENT_TIMEOUT,
+        max_retries=_CLIENT_MAX_RETRIES,
+    )
 
 
 def get_aws_region() -> str:

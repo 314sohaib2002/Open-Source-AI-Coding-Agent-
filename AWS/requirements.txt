@@ -1,5 +1,6 @@
 # AWS Bedrock localhost UI
 anthropic[bedrock]>=0.40.0
+boto3>=1.34.131
 fastapi>=0.110.0
 uvicorn>=0.29.0
 

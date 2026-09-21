@@ -4,6 +4,37 @@ MCP Tool Definitions (Model Context Protocol style)
 
 MCP_TOOLS = [
     {
+        "name": "update_plan",
+        "description": "Create or update a short execution plan for a genuinely multi-step task. Use once after initial exploration and again only when step status or scope materially changes; skip it for simple questions and one-step edits.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "explanation": {
+                    "type": "string",
+                    "description": "Optional concise reason for creating or revising the plan."
+                },
+                "steps": {
+                    "type": "array",
+                    "description": "Ordered plan with 2-12 short, verifiable steps.",
+                    "minItems": 2,
+                    "maxItems": 12,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "step": {"type": "string", "description": "Concrete action or checkpoint."},
+                            "status": {
+                                "type": "string",
+                                "enum": ["pending", "in_progress", "completed"]
+                            }
+                        },
+                        "required": ["step", "status"]
+                    }
+                }
+            },
+            "required": ["steps"]
+        }
+    },
+    {
         "name": "read_file",
         "description": "Read a contiguous page of a text file with 1-based line numbers. Large files are bounded by line and character budgets so the middle is never silently removed; follow the returned next offset to continue. For binary Office workbooks (.xlsm/.xlsb/.docm) use read_vba instead.",
         "input_schema": {

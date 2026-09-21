@@ -176,6 +176,16 @@
   <input id="file-input" type="file" multiple hidden>
   <input id="folder-input" type="file" webkitdirectory multiple hidden>
   <div id="toast-region" class="toast-region" aria-live="assertive"></div>
+  <!-- Overlay, not a grid child, so the shell layout is untouched. -->
+  <div id="stale-build" class="stale-build" role="status" aria-live="polite" hidden>
+    <span class="stale-build-icon" aria-hidden="true">&#9888;</span>
+    <span class="stale-build-text">
+      This server is running <strong>older code</strong> than the files on disk.
+      Restart <code>AWS/start_localhost.ps1</code> so your edits and fixes take effect.
+    </span>
+    <button id="stale-build-dismiss" class="stale-build-dismiss" type="button"
+            title="Dismiss until sources change again" aria-label="Dismiss stale build notice">&times;</button>
+  </div>
   <script src="/static/app.js"></script>
 </body>
 </html>

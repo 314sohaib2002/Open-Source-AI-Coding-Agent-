@@ -19,7 +19,8 @@
     attachFolder: $("attach-folder-button"), fileInput: $("file-input"), folderInput: $("folder-input"),
     attachmentList: $("attachment-list"), activityLog: $("activity-log"),
     activityCount: $("activity-count"), jumpLatest: $("jump-latest"), toasts: $("toast-region"),
-    newChat: $("new-chat-button"), sessionList: $("session-list")
+    newChat: $("new-chat-button"), sessionList: $("session-list"),
+    staleBuild: $("stale-build"), staleBuildDismiss: $("stale-build-dismiss")
   };
 
   const CONFIG_KEY = "aws-agent-ui-config-v1";
@@ -27,7 +28,7 @@
   const SESSIONS_KEY = "aws-agent-ui-sessions-v2";
   const TRANSCRIPT_PREFIX = "aws-agent-ui-transcript-v2:";
   const SESSION_KEY = "aws-agent-ui-session-v1";
-  const REQUIRED_PROTOCOL_VERSION = 5;
+  const REQUIRED_PROTOCOL_VERSION = 6;
   const MAX_TRANSCRIPT = 400;
   const MAX_STORED_TOOL_RESULT = 2500;
   const MAX_TOTAL_ATTACHMENT_BYTES = 12 * 1024 * 1024;
@@ -41,6 +42,9 @@
   let socket = null;
   let connected = false;
   let backendCompatible = true;
+  let runningBuild = "";
+  let staleBuildSeen = "";
+  let staleBuildDismissed = false;
   let processing = false;
   let stopping = false;
   let compacting = false;
@@ -50,6 +54,8 @@
   let mode = "agent";
   let tokensIn = 0;
   let tokensOut = 0;
+  let cacheReadTokens = 0;
+  let cacheWriteTokens = 0;
   let activityCount = 0;
   let reconnectTimer = null;
   let reconnectDelay = 800;
@@ -58,6 +64,15 @@
   let pendingToolCards = [];
   let activeWorkGroup = null;
   let turnFileChanges = new Map();
+  let streamingRow = null;
+  let streamingTurn = 0;
+  let turnStartedAt = 0;
+  let modelStartedAt = 0;
+  let modelClock = null;
+  let modelClockLabel = "Waiting for Bedrock";
+  let streamScrollFrame = null;
+  let streamStickToBottom = false;
+  let compactionCardCounter = 0;
   const pendingSessionDeletes = new Set();
 
   let sessionId = localStorage.getItem(SESSION_KEY);
@@ -211,6 +226,39 @@
     ui.status.innerHTML = `<i></i>${escapeHtml(label || (on ? "Connected" : "Disconnected"))}`;
   }
 
+  // A server started before your latest edit keeps serving the old module, and
+  // REQUIRED_PROTOCOL_VERSION only catches that when the wire format changed.
+  // Surface the mismatch so a fix that exists on disk is never mistaken for a
+  // fix that is running.
+  function applyBuildStatus(status) {
+    if (!status || typeof status !== "object") return;
+    if (status.build) runningBuild = status.build;
+    const stale = status.stale === true;
+    if (stale && staleBuildSeen !== status.diskBuild) {
+      staleBuildSeen = status.diskBuild || "";
+      staleBuildDismissed = false;
+      toast("Server is running older code than the files on disk. Restart AWS/start_localhost.ps1 to apply your edits.", true);
+    }
+    if (!stale) {
+      staleBuildSeen = "";
+      staleBuildDismissed = false;
+    }
+    ui.staleBuild.hidden = !stale || staleBuildDismissed;
+    ui.status.title = runningBuild
+      ? `Running build ${runningBuild}${stale ? " (stale - restart to apply disk changes)" : ""}`
+      : "";
+  }
+
+  async function pollBuildStatus() {
+    try {
+      const response = await fetch("/health", { cache: "no-store" });
+      if (!response.ok) return;
+      applyBuildStatus(await response.json());
+    } catch (error) {
+      // Offline or mid-restart; the connection status already reflects that.
+    }
+  }
+
   function refreshSendButton() {
     const stopMode = processing;
     ui.send.classList.toggle("stop-mode", stopMode);
@@ -224,8 +272,12 @@
   }
 
   function setProcessing(on) {
+    if (on && !processing) turnStartedAt = performance.now();
     processing = on;
-    if (!on) stopping = false;
+    if (!on) {
+      stopping = false;
+      stopModelClock();
+    }
     refreshSendButton();
     ui.compact.disabled = on || compacting;
     ui.prompt.disabled = on || compacting;
@@ -285,6 +337,8 @@
       renderSessions();
       updateAgentAccess(false);
       setStatus(false, "Disconnected");
+      stopModelClock();
+      freezeStreamingMessage("Connection lost");
       finalizeWorkGroup("Connection lost", true);
       setProcessing(false);
       setCompacting(false);
@@ -308,6 +362,7 @@
     switch (message.type) {
       case "ready":
         backendCompatible = Number(message.protocolVersion || 0) >= REQUIRED_PROTOCOL_VERSION;
+        applyBuildStatus(message);
         updateAgentAccess(!!message.agentAccess);
         sessionId = message.sessionId || sessionId;
         localStorage.setItem(SESSION_KEY, sessionId);
@@ -326,7 +381,7 @@
           addMessage("system", "Saved model context was restored for this chat. The older visual transcript is unavailable, but the agent can continue from it.", false);
         }
         if (!backendCompatible) {
-          addMessage("error", "The localhost backend is an older running process. Restart AWS/start_localhost.ps1 before sending so compaction and the conversation-history repair are active.", false);
+          addMessage("error", "The localhost backend is an older running process. Restart AWS/start_localhost.ps1 before sending so response streaming and the latest conversation safeguards are active.", false);
         }
         if (ui.workspace.value && ui.workspace.value !== message.workspace) {
           send({ type: "set_workspace", workspace: ui.workspace.value });
@@ -359,17 +414,32 @@
         ui.browseWorkspace.disabled = !!message.open;
         ui.browseWorkspace.textContent = message.open ? "Choosing…" : "Browse…";
         break;
+      case "model_status":
+        if (message.phase === "inference") {
+          startModelClock(Number(message.turn || 0), "Waiting for Bedrock");
+        } else if (message.phase === "compaction") {
+          startModelClock(Number(message.turn || 0), "Compacting context");
+        } else if (message.phase === "finalizing") {
+          startModelClock(Number(message.turn || 0), "Preparing final answer");
+        }
+        break;
+      case "assistant_delta":
+        appendAssistantDelta(message.text || "", Number(message.turn || 0));
+        break;
       case "assistant":
+        stopModelClock();
         if (message.final === false) {
+          discardStreamingMessage();
           addWorkNote(message.text || "", true);
           updateWorkGroup("Continuing with tools...");
         } else {
           finalizeWorkGroup("Completed");
-          addMessage("assistant", message.text || "", true);
+          finalizeStreamingMessage(message.text || "");
           flushEditedFilesSummary(true);
         }
         break;
       case "tool_call":
+        stopModelClock();
         addToolCard(message.tool, message.input, true);
         break;
       case "tool_result":
@@ -379,10 +449,25 @@
         trackFileChange(message);
         break;
       case "usage":
-        tokensIn += Number(message.inputTokens || 0);
-        tokensOut += Number(message.outputTokens || 0);
-        ui.tokens.textContent = `↑${tokensIn.toLocaleString()} ↓${tokensOut.toLocaleString()}`;
-        saveTranscript({ type: "usage", inputTokens: message.inputTokens || 0, outputTokens: message.outputTokens || 0 });
+        {
+          const inputTokens = safeTokenCount(message.inputTokens);
+          const outputTokens = safeTokenCount(message.outputTokens);
+          const cacheRead = safeTokenCount(message.cacheReadTokens);
+          const cacheWrite = safeTokenCount(message.cacheWriteTokens);
+          tokensIn += inputTokens;
+          tokensOut += outputTokens;
+          cacheReadTokens += cacheRead;
+          cacheWriteTokens += cacheWrite;
+          saveUsageSnapshot();
+          renderTokenUsage();
+          saveTranscript({
+            type: "usage",
+            inputTokens,
+            outputTokens,
+            cacheReadTokens: cacheRead,
+            cacheWriteTokens: cacheWrite,
+          });
+        }
         break;
       case "context":
         updateContext(message);
@@ -424,6 +509,8 @@
         break;
       case "error":
         hideThinking();
+        stopModelClock();
+        freezeStreamingMessage("Stream interrupted");
         finalizeWorkGroup("Stopped with an error", true);
         accessChanging = false;
         refreshAgentAccessButton();
@@ -436,6 +523,8 @@
         setCompacting(false);
         break;
       case "done":
+        stopModelClock();
+        freezeStreamingMessage(stopping ? "Stopped" : "Incomplete");
         finalizeWorkGroup(stopping ? "Stopped" : "Completed");
         flushEditedFilesSummary(true);
         setProcessing(false);
@@ -549,15 +638,18 @@
   }
 
   function loadSessionView() {
+    cancelStreamScroll();
     ui.messages.textContent = "";
     tokensIn = 0;
     tokensOut = 0;
+    cacheReadTokens = 0;
+    cacheWriteTokens = 0;
     activityCount = 0;
     pendingToolCards = [];
     activeWorkGroup = null;
     turnFileChanges = new Map();
     attachments = [];
-    ui.tokens.textContent = "In 0 / Out 0";
+    renderTokenUsage();
     ui.activityCount.textContent = "0";
     ui.activityLog.innerHTML = '<span class="muted">No tool activity yet.</span>';
     renderAttachments();
@@ -646,6 +738,27 @@
     return amount >= 1000 ? `${(amount / 1000).toFixed(amount >= 10000 ? 0 : 1)}k` : String(amount);
   }
 
+  function safeTokenCount(value) {
+    const amount = Number(value);
+    return Number.isFinite(amount) && amount > 0 ? Math.floor(amount) : 0;
+  }
+
+  function saveUsageSnapshot() {
+    const session = sessions.find((item) => item?.id === sessionId);
+    if (!session) return;
+    session.usage = {
+      inputTokens: tokensIn,
+      outputTokens: tokensOut,
+      cacheReadTokens,
+      cacheWriteTokens,
+    };
+  }
+
+  function renderTokenUsage() {
+    ui.tokens.textContent = `↑${tokensIn.toLocaleString()} ↓${tokensOut.toLocaleString()} · cache R${cacheReadTokens.toLocaleString()} W${cacheWriteTokens.toLocaleString()}`;
+    ui.tokens.title = `Input tokens: ${tokensIn.toLocaleString()}; output tokens: ${tokensOut.toLocaleString()}; prompt-cache read tokens: ${cacheReadTokens.toLocaleString()}; prompt-cache write tokens: ${cacheWriteTokens.toLocaleString()}`;
+  }
+
   function updateContext(stats) {
     const estimated = Number(stats.estimatedTokens || 0);
     const budget = Number(stats.budgetTokens || 0);
@@ -688,6 +801,22 @@
     if (force || nearBottom()) requestAnimationFrame(() => { ui.messages.scrollTop = ui.messages.scrollHeight; });
   }
 
+  function scheduleStreamScroll() {
+    streamStickToBottom = true;
+    if (streamScrollFrame) return;
+    streamScrollFrame = requestAnimationFrame(() => {
+      streamScrollFrame = null;
+      if (streamStickToBottom) ui.messages.scrollTop = ui.messages.scrollHeight;
+      streamStickToBottom = false;
+    });
+  }
+
+  function cancelStreamScroll() {
+    if (streamScrollFrame) cancelAnimationFrame(streamScrollFrame);
+    streamScrollFrame = null;
+    streamStickToBottom = false;
+  }
+
   function addMessage(role, text, record = false, messageAttachments = []) {
     const shouldScroll = nearBottom();
     hideWelcome();
@@ -718,7 +847,128 @@
       const safeAttachments = messageAttachments.map(({ name, kind, size }) => ({ name, kind, size }));
       saveTranscript({ type: role, text, attachments: safeAttachments });
     }
-    if (shouldScroll) scrollBottom(true);
+    if (shouldScroll) scheduleStreamScroll();
+    return row;
+  }
+
+  function formatElapsed(startedAt) {
+    if (!startedAt) return "0s";
+    const seconds = Math.max(0, (performance.now() - startedAt) / 1000);
+    return seconds < 10 ? `${seconds.toFixed(1)}s` : `${Math.round(seconds)}s`;
+  }
+
+  function refreshModelClock() {
+    if (!processing || !modelStartedAt) return;
+    const elapsed = formatElapsed(modelStartedAt);
+    if (streamingRow && streamingRow.isConnected) {
+      const head = streamingRow.querySelector(".message-head");
+      if (head) head.textContent = `Agent · Generating · ${elapsed}`;
+    } else {
+      updateWorkGroup(`${modelClockLabel} · ${elapsed}`);
+    }
+  }
+
+  function startModelClock(turn, label) {
+    if (modelClock && streamingTurn === turn && modelClockLabel === label) return;
+    stopModelClock();
+    if (streamingRow) discardStreamingMessage();
+    modelStartedAt = performance.now();
+    streamingTurn = turn;
+    modelClockLabel = label || "Waiting for Bedrock";
+    updateWorkGroup(`${modelClockLabel} · 0s`);
+    modelClock = setInterval(refreshModelClock, 250);
+  }
+
+  function stopModelClock() {
+    if (modelClock) clearInterval(modelClock);
+    modelClock = null;
+    modelStartedAt = 0;
+    modelClockLabel = "Waiting for Bedrock";
+  }
+
+  function appendAssistantDelta(text, turn) {
+    if (!text || !processing) return;
+    const shouldScroll = nearBottom();
+    if (streamingRow && streamingTurn !== turn) discardStreamingMessage();
+    streamingTurn = turn;
+    if (!streamingRow) {
+      streamingRow = addMessage("assistant", "", false);
+      streamingRow.classList.add("streaming");
+      streamingRow.setAttribute("aria-live", "off");
+      streamingRow.setAttribute("aria-busy", "true");
+      if (activeWorkGroup) {
+        const steps = Number(activeWorkGroup.dataset.steps || 0);
+        if (!steps) {
+          activeWorkGroup.remove();
+          activeWorkGroup = null;
+        } else {
+          updateWorkGroup("Generating answer...");
+        }
+      }
+    }
+    const body = streamingRow.querySelector(".message-body");
+    if (body) body.appendChild(document.createTextNode(text));
+    refreshModelClock();
+    if (shouldScroll) scheduleStreamScroll();
+  }
+
+  function discardStreamingMessage() {
+    if (streamingRow && streamingRow.isConnected) streamingRow.remove();
+    streamingRow = null;
+    streamingTurn = 0;
+  }
+
+  function freezeStreamingMessage(label) {
+    if (!streamingRow || !streamingRow.isConnected) {
+      discardStreamingMessage();
+      return;
+    }
+    const head = streamingRow.querySelector(".message-head");
+    const body = streamingRow.querySelector(".message-body");
+    streamingRow.setAttribute("aria-live", "polite");
+    if (head) head.textContent = `Agent · ${label} · Partial`;
+    streamingRow.classList.remove("streaming");
+    streamingRow.classList.add("partial");
+    streamingRow.setAttribute("aria-busy", "false");
+    saveTranscript({ type: "assistant_partial", text: body?.textContent || "", label });
+    streamingRow = null;
+    streamingTurn = 0;
+  }
+
+  function finalizeStreamingMessage(text) {
+    const finalText = String(text || "");
+    if (!streamingRow || !streamingRow.isConnected) {
+      discardStreamingMessage();
+      const row = addMessage("assistant", finalText, true);
+      const head = row.querySelector(".message-head");
+      if (head) head.textContent = `Agent · ${formatElapsed(turnStartedAt)}`;
+      return;
+    }
+    const shouldScroll = nearBottom();
+    const row = streamingRow;
+    const body = row.querySelector(".message-body");
+    const head = row.querySelector(".message-head");
+    row.setAttribute("aria-live", "polite");
+    if (body) {
+      body.innerHTML = renderMarkdown(finalText);
+      linkifyFileReferences(body);
+    }
+    if (head) head.textContent = `Agent · ${formatElapsed(turnStartedAt)}`;
+    row.classList.remove("streaming");
+    row.setAttribute("aria-busy", "false");
+    saveTranscript({ type: "assistant", text: finalText });
+    streamingRow = null;
+    streamingTurn = 0;
+    if (shouldScroll) scheduleStreamScroll();
+  }
+
+  function addPartialMessage(text, label) {
+    const row = addMessage("assistant", "", false);
+    row.classList.add("partial");
+    const head = row.querySelector(".message-head");
+    const body = row.querySelector(".message-body");
+    if (head) head.textContent = `Agent · ${label || "Stopped"} · Partial`;
+    if (body) body.textContent = String(text || "");
     return row;
   }
 
@@ -778,6 +1028,7 @@
     const group = document.createElement("details");
     group.className = "work-group running";
     group.dataset.steps = "0";
+    group.setAttribute("aria-live", "off");
     const summary = document.createElement("summary");
     summary.innerHTML = `
       <span class="work-group-indicator" aria-hidden="true"><i></i></span>
@@ -834,6 +1085,7 @@
     }
     pendingToolCards.forEach((card) => {
       if (!group.contains(card)) return;
+      if (card._toolTimer) clearInterval(card._toolTimer);
       const toolStatus = card.querySelector(".tool-status");
       if (toolStatus && !toolStatus.classList.contains("ok") && !toolStatus.classList.contains("fail")) {
         toolStatus.textContent = status === "Stopped" ? "stopped" : "incomplete";
@@ -890,10 +1142,10 @@
     const before = Number(message.before?.estimatedTokens || 0);
     const after = Number(message.after?.estimatedTokens || (compacted ? 0 : before));
     const saved = Math.max(0, before - after);
+    const savedPercent = before > 0 ? Math.round((saved / before) * 100) : 0;
 
     const card = document.createElement("section");
-    card.className = `compaction-card complete${compacted ? "" : " empty"}`;
-    card.setAttribute("role", "status");
+    card.className = `compaction-card complete${compacted ? " minimized" : " empty"}`;
 
     const icon = document.createElement("div");
     icon.className = "compaction-result-icon";
@@ -904,6 +1156,9 @@
     content.className = "compaction-card-content";
     const head = document.createElement("div");
     head.className = "compaction-card-head";
+    head.setAttribute("role", "status");
+    head.setAttribute("aria-live", "polite");
+    head.setAttribute("aria-atomic", "true");
     const title = document.createElement("strong");
     title.textContent = compacted ? "Context compacted" : "Nothing to compact";
     const badge = document.createElement("span");
@@ -911,11 +1166,38 @@
     badge.textContent = automatic ? "Automatic" : "Manual";
     head.append(title, badge);
 
+    const body = document.createElement("div");
+    body.className = "compaction-card-body";
+    body.id = `compaction-card-body-${++compactionCardCounter}`;
+
+    if (compacted) {
+      const inlineMetrics = document.createElement("span");
+      inlineMetrics.className = "compaction-inline-metrics";
+      inlineMetrics.textContent = `~${formatTokens(before)} → ~${formatTokens(after)} · ${savedPercent}% smaller`;
+      const toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.className = "compaction-toggle";
+      toggle.setAttribute("aria-controls", body.id);
+
+      const setExpanded = (expanded) => {
+        body.hidden = !expanded;
+        card.classList.toggle("minimized", !expanded);
+        toggle.setAttribute("aria-expanded", String(expanded));
+        toggle.textContent = expanded ? "Minimize" : "Show details";
+      };
+      toggle.addEventListener("click", () => {
+        setExpanded(toggle.getAttribute("aria-expanded") !== "true");
+      });
+      head.append(inlineMetrics, toggle);
+      setExpanded(false);
+    }
+
     const description = document.createElement("p");
     description.textContent = compacted
       ? "Older turns were summarized into a smaller working context. Your visible chat remains unchanged."
       : "Start a longer conversation before compacting its model context.";
-    content.append(head, description);
+    body.appendChild(description);
+    content.append(head, body);
 
     if (compacted) {
       const metrics = document.createElement("div");
@@ -925,21 +1207,29 @@
         <b aria-hidden="true">→</b>
         <span><small>After</small><strong>~${formatTokens(after)}</strong></span>
         <em>Saved ~${formatTokens(saved)} tokens</em>`;
-      content.appendChild(metrics);
+      body.appendChild(metrics);
     }
 
     if (compacted && message.summary) {
       const details = document.createElement("details");
       details.className = "compaction-summary";
-      details.open = true;
       const summaryTitle = document.createElement("summary");
-      summaryTitle.textContent = "Compacted summary";
+      summaryTitle.textContent = "Show compacted summary";
       const summaryBody = document.createElement("div");
       summaryBody.className = "message-body compaction-summary-body";
-      summaryBody.innerHTML = renderMarkdown(message.summary);
-      linkifyFileReferences(summaryBody);
+      let summaryRendered = false;
+      details.addEventListener("toggle", () => {
+        summaryTitle.textContent = details.open
+          ? "Hide compacted summary"
+          : "Show compacted summary";
+        if (details.open && !summaryRendered) {
+          summaryBody.innerHTML = renderMarkdown(message.summary);
+          linkifyFileReferences(summaryBody);
+          summaryRendered = true;
+        }
+      });
       details.append(summaryTitle, summaryBody);
-      content.appendChild(details);
+      body.appendChild(details);
     }
 
     card.append(icon, content);
@@ -960,6 +1250,11 @@
 
   function toolTarget(tool, input) {
     if (tool === "inspect_python_symbols" && input) return String(input.query || input.path || "");
+    if (tool === "update_plan" && Array.isArray(input?.steps)) {
+      const completed = input.steps.filter((step) => step?.status === "completed").length;
+      const active = input.steps.find((step) => step?.status === "in_progress");
+      return `${completed}/${input.steps.length} done${active?.step ? ` · ${active.step}` : ""}`;
+    }
     const fields = { read_file: "path", write_file: "path", edit_file: "path", list_directory: "path", check_python: "path", run_python_and_fix: "script_path", run_terminal_command: "command", search_files: "pattern", search_in_files: "query", web_search: "query", fetch_webpage: "url" };
     const key = fields[tool];
     return key && input && input[key] != null ? String(input[key]) : "";
@@ -980,13 +1275,17 @@
     target.title = target.textContent;
     const status = document.createElement("span");
     status.className = "tool-status";
-    status.textContent = "running…";
+    const startedAt = performance.now();
+    status.textContent = "running · 0s";
     summary.append(name, target, status);
     const pre = document.createElement("pre");
     pre.className = "tool-details";
     pre.textContent = JSON.stringify(input || {}, null, 2);
     details.append(summary, pre);
     group.querySelector(".work-group-items").appendChild(details);
+    details._toolTimer = setInterval(() => {
+      status.textContent = `running · ${formatElapsed(startedAt)}`;
+    }, 250);
     pendingToolCards.push(details);
     updateWorkGroup(`Running ${tool || "tool"}...`, true);
     if (record) saveTranscript({ type: "tool_call", tool, input });
@@ -1011,6 +1310,7 @@
   function applyToolResult(message, record = false) {
     const card = pendingToolCards.shift();
     if (!card) return;
+    if (card._toolTimer) clearInterval(card._toolTimer);
     const raw = String(message.result || "");
     const failed = toolResultFailed(raw);
     const status = card.querySelector(".tool-status");
@@ -1562,12 +1862,15 @@
   }
 
   function resetConversation() {
+    cancelStreamScroll();
     ui.messages.textContent = "";
     transcript = [];
     localStorage.removeItem(transcriptKey(sessionId));
     tokensIn = tokensOut = 0;
+    cacheReadTokens = cacheWriteTokens = 0;
+    saveUsageSnapshot();
     activityCount = 0;
-    ui.tokens.textContent = "↑0 ↓0";
+    renderTokenUsage();
     ui.activityCount.textContent = "0";
     ui.activityLog.innerHTML = '<span class="muted">No tool activity yet.</span>';
     pendingToolCards = [];
@@ -1582,7 +1885,21 @@
   }
 
   function replayTranscript() {
-    if (!Array.isArray(transcript) || !transcript.length) return;
+    // Make replay idempotent so a reconnect/view refresh cannot double totals.
+    tokensIn = tokensOut = 0;
+    cacheReadTokens = cacheWriteTokens = 0;
+    const savedUsage = sessions.find((item) => item?.id === sessionId)?.usage;
+    const hasSavedUsage = savedUsage && typeof savedUsage === "object";
+    if (hasSavedUsage) {
+      tokensIn = safeTokenCount(savedUsage.inputTokens);
+      tokensOut = safeTokenCount(savedUsage.outputTokens);
+      cacheReadTokens = safeTokenCount(savedUsage.cacheReadTokens);
+      cacheWriteTokens = safeTokenCount(savedUsage.cacheWriteTokens);
+    }
+    if (!Array.isArray(transcript) || !transcript.length) {
+      renderTokenUsage();
+      return;
+    }
     transcript.forEach((entry, entryIndex) => {
       if (entry.type === "user") {
         finalizeWorkGroup("Completed");
@@ -1612,14 +1929,21 @@
         addMessage(entry.type, entry.text || "", false, entry.attachments || []);
       }
       else if (entry.type === "assistant_work") addWorkNote(entry.text || "", false);
+      else if (entry.type === "assistant_partial") addPartialMessage(entry.text || "", entry.label);
       else if (entry.type === "compaction") addCompactionResult(entry, false);
       else if (entry.type === "edited_files") addEditedFilesSummary(entry.files, false);
       else if (entry.type === "tool_call") addToolCard(entry.tool, entry.input, false);
       else if (entry.type === "tool_result") applyToolResult(entry, false);
-      else if (entry.type === "usage") { tokensIn += Number(entry.inputTokens || 0); tokensOut += Number(entry.outputTokens || 0); }
+      else if (entry.type === "usage" && !hasSavedUsage) {
+        tokensIn += safeTokenCount(entry.inputTokens);
+        tokensOut += safeTokenCount(entry.outputTokens);
+        cacheReadTokens += safeTokenCount(entry.cacheReadTokens);
+        cacheWriteTokens += safeTokenCount(entry.cacheWriteTokens);
+      }
     });
+    if (!hasSavedUsage) saveUsageSnapshot();
     finalizeWorkGroup("Completed");
-    ui.tokens.textContent = `↑${tokensIn.toLocaleString()} ↓${tokensOut.toLocaleString()}`;
+    renderTokenUsage();
     scrollBottom(true);
   }
 
@@ -1651,6 +1975,10 @@
   ui.agentAccess.addEventListener("click", toggleAgentAccess);
   ui.newChat.addEventListener("click", newChat);
   ui.export.addEventListener("click", exportConversation);
+  ui.staleBuildDismiss.addEventListener("click", () => {
+    staleBuildDismissed = true;
+    ui.staleBuild.hidden = true;
+  });
   ui.agentMode.addEventListener("click", () => setMode("agent"));
   ui.askMode.addEventListener("click", () => setMode("ask"));
   ui.attach.addEventListener("click", () => ui.fileInput.click());
@@ -1662,7 +1990,11 @@
     ui.shell.classList.toggle("sidebar-closed", ui.sidebar.classList.contains("closed"));
   });
   ui.jumpLatest.addEventListener("click", () => scrollBottom(true));
-  ui.messages.addEventListener("scroll", () => ui.jumpLatest.classList.toggle("hidden", nearBottom()));
+  ui.messages.addEventListener("scroll", () => {
+    const pinned = nearBottom();
+    if (!pinned) streamStickToBottom = false;
+    ui.jumpLatest.classList.toggle("hidden", pinned);
+  });
   ui.messages.addEventListener("click", async (event) => {
     const fileLink = event.target.closest(".vscode-file-link");
     if (fileLink) {
@@ -1691,4 +2023,8 @@
   saveSessions();
   replayTranscript();
   connectSocket();
+  // Sources are usually edited while this page stays open, so re-check rather
+  // than trusting only the value captured at connection time.
+  pollBuildStatus();
+  setInterval(pollBuildStatus, 20000);
 })();

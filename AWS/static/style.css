@@ -278,7 +278,14 @@ button:disabled { opacity: .45; cursor: default; transform: none !important; }
 .compaction-card-content { min-width: 0; }
 .compaction-card-head { display: flex; align-items: center; gap: 9px; }
 .compaction-card-head strong { color: #ddd8ff; font-size: 12px; letter-spacing: .01em; }
-.compaction-card-content > p { margin: 5px 0 10px; color: #8f9cb0; font-size: 11px; line-height: 1.5; }
+.compaction-card-body > p { margin: 5px 0 10px; color: #8f9cb0; font-size: 11px; line-height: 1.5; }
+.compaction-card-body[hidden] { display: none; }
+.compaction-card.minimized { grid-template-columns: 32px minmax(0, 1fr); gap: 10px; margin-bottom: 11px; padding: 9px 12px; }
+.compaction-card.minimized .compaction-result-icon { width: 30px; height: 30px; border-radius: 9px; font-size: 13px; }
+.compaction-inline-metrics { min-width: 0; margin-left: auto; color: #8391a5; font: 9px ui-monospace, SFMono-Regular, Consolas, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.compaction-toggle { flex: 0 0 auto; padding: 4px 7px; border: 1px solid rgba(155, 140, 255, .28); border-radius: 7px; background: rgba(155, 140, 255, .08); color: #bbb1f4; cursor: pointer; font-size: 9px; }
+.compaction-toggle:hover { background: rgba(155, 140, 255, .16); color: #ddd8ff; }
+.compaction-toggle:focus-visible { outline: 2px solid #9b8cff; outline-offset: 2px; }
 .compaction-badge {
   padding: 3px 7px;
   border: 1px solid rgba(155, 140, 255, .25);
@@ -411,6 +418,46 @@ button:disabled { opacity: .45; cursor: default; transform: none !important; }
 .toast { max-width: 390px; padding: 10px 13px; border: 1px solid var(--border); border-radius: 9px; background: #181c25; box-shadow: var(--shadow); color: #d8dee8; font-size: 12px; animation: enter .18s ease; }
 .toast.error { border-color: rgba(240, 111, 120, .6); color: #ffb0b5; }
 @keyframes enter { from { opacity: 0; transform: translateY(-6px); } }
+
+/* Stale-build notice: a fix on disk that is not in the running process. */
+.stale-build {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 14px;
+  border-bottom: 1px solid rgba(240, 180, 90, .55);
+  background: rgba(58, 42, 14, .96);
+  color: #ffdca8;
+  font-size: 12px;
+  animation: enter .18s ease;
+}
+.stale-build[hidden] { display: none; }
+.stale-build-icon { flex: none; font-size: 14px; }
+.stale-build-text { min-width: 0; }
+.stale-build code {
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: rgba(0, 0, 0, .35);
+  font: 11px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+.stale-build-dismiss {
+  flex: none;
+  margin-left: auto;
+  padding: 2px 8px;
+  border: 1px solid rgba(240, 180, 90, .4);
+  border-radius: 6px;
+  background: transparent;
+  color: #ffdca8;
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1.2;
+}
+.stale-build-dismiss:hover { background: rgba(240, 180, 90, .16); }
 
 @media (max-width: 1100px) {
   .role-legend { display: none; }
@@ -916,6 +963,23 @@ button.secondary:hover { border-color: rgba(155, 140, 255, .36); background: rgb
 }
 .message.user { border-color: rgba(89, 185, 255, .32); background: linear-gradient(112deg, rgba(34, 113, 183, .16), rgba(18, 32, 49, .69)); color: var(--user); }
 .message.assistant { border-color: rgba(194, 175, 255, .29); background: linear-gradient(112deg, rgba(123, 92, 224, .15), rgba(25, 23, 46, .68)); color: var(--agent); }
+.message.assistant.streaming { border-color: rgba(194, 175, 255, .48); }
+.message.assistant.streaming .message-head { color: #d1c5ff; }
+.message.assistant.streaming .message-body { white-space: pre-wrap; }
+.message.assistant.streaming .message-body::after {
+  content: "";
+  width: 7px;
+  height: 1.05em;
+  display: inline-block;
+  margin-left: 4px;
+  border-radius: 2px;
+  background: var(--agent);
+  vertical-align: -.15em;
+  animation: stream-caret .8s steps(2, end) infinite;
+}
+@keyframes stream-caret { 50% { opacity: .2; } }
+.message.assistant.partial { border-style: dashed; opacity: .82; }
+.message.assistant.partial .message-body { white-space: pre-wrap; }
 .message.system { border-color: rgba(243, 191, 100, .28); background: linear-gradient(112deg, rgba(137, 99, 37, .13), rgba(35, 29, 20, .6)); color: var(--system); }
 .message.error { border-color: rgba(255, 119, 130, .36); background: linear-gradient(112deg, rgba(158, 52, 63, .14), rgba(39, 20, 25, .62)); color: var(--red); }
 .message-avatar {

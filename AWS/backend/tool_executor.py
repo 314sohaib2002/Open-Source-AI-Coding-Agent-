@@ -10,6 +10,7 @@ import json
 import platform
 import shlex
 import signal
+import ssl
 import stat
 import subprocess
 import shutil
@@ -25,6 +26,7 @@ import urllib.error
 import urllib.request
 import urllib.parse
 import xml.etree.ElementTree as ET
+import zlib
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Optional, Callable
@@ -45,10 +47,12 @@ BLOCKED_COMMAND_PATTERNS = [
     r'\bpoweroff\b',                    # poweroff
 ]
 
-# Tools that only observe the system — the full set allowed in Ask mode.
-# Everything NOT listed here mutates state (writes, deletes, runs commands)
-# and is rejected while the executor is in read-only mode.
+# Tools that do not mutate the workspace/system — the full set allowed in Ask
+# mode. ``update_plan`` changes only model-visible bookkeeping. Everything not
+# listed here mutates state (writes, deletes, runs commands) and is rejected
+# while the executor is in read-only mode.
 READ_ONLY_TOOLS = {
+    "update_plan",
     "read_file", "list_directory", "search_files", "search_in_files",
     "get_file_info", "check_python", "inspect_python_symbols", "analyze_error", "web_search",
     "fetch_webpage", "read_vba",
@@ -181,7 +185,17 @@ class MCPToolExecutor:
             file_change_callback: Called after a text file is changed successfully.
                                  Takes (path, old_content, new_content, action).
         """
-        self.log: Callable[[str], None] = log_callback or print
+        log_sink: Callable[[str], None] = log_callback or print
+        self._log_lock = threading.RLock()
+
+        def synchronized_log(message: str) -> None:
+            # Independent read-only tools may run concurrently. Serialize an
+            # arbitrary host callback so GUI/event sinks never need to be
+            # thread-safe merely to receive executor diagnostics.
+            with self._log_lock:
+                log_sink(message)
+
+        self.log: Callable[[str], None] = synchronized_log
         self._sandbox_root: Optional[Path] = (
             Path(sandbox_root).resolve() if sandbox_root else None
         )
@@ -424,6 +438,47 @@ class MCPToolExecutor:
             return f"Permission Error: {e}"
         except Exception as e:
             return f"Error executing {tool_name}: {str(e)}"
+
+    def _tool_update_plan(self, steps: list, explanation: str = "") -> str:
+        """Validate and echo a bounded plan into the durable model history."""
+        if not isinstance(steps, list) or not 2 <= len(steps) <= 12:
+            return "Error: A plan must contain between 2 and 12 steps."
+        allowed = {"pending", "in_progress", "completed"}
+        normalized = []
+        for index, item in enumerate(steps, 1):
+            if not isinstance(item, dict):
+                return f"Error: Plan step {index} must be an object."
+            if not isinstance(item.get("step"), str):
+                return f"Error: Plan step {index} description must be text."
+            if not isinstance(item.get("status"), str):
+                return f"Error: Plan step {index} status must be text."
+            text = " ".join(item["step"].split())
+            status = item["status"].strip().lower()
+            if not text:
+                return f"Error: Plan step {index} must have a description."
+            if status not in allowed:
+                return (
+                    f"Error: Plan step {index} has invalid status '{status}'. "
+                    "Use pending, in_progress, or completed."
+                )
+            normalized.append({"step": text[:240], "status": status})
+
+        active = sum(step["status"] == "in_progress" for step in normalized)
+        incomplete = any(step["status"] != "completed" for step in normalized)
+        if active > 1 or (incomplete and active != 1):
+            return "Error: An unfinished plan must have exactly one in_progress step."
+
+        if not isinstance(explanation, str):
+            return "Error: Plan explanation must be text."
+        payload = {
+            "ok": True,
+            "explanation": " ".join(explanation.split())[:400],
+            "completed": sum(step["status"] == "completed" for step in normalized),
+            "total": len(normalized),
+            "steps": normalized,
+        }
+        self.log(f"Plan updated: {payload['completed']}/{payload['total']} completed")
+        return json.dumps(payload, ensure_ascii=False)
 
     # ─── File Tools ──────────────────────────────────────────
 
@@ -1399,17 +1454,92 @@ class MCPToolExecutor:
                 failures.append(f"{provider_name}: no parseable results")
                 continue
 
+            relevant = self._rank_relevant_results(results, query)
+            if not relevant:
+                failures.append(
+                    f"{provider_name}: {len(results)} results were unrelated to the query"
+                )
+                continue
+
             output = f"Web search results for: {query}\nSource: {provider_name}\n\n"
-            for i, result in enumerate(results, 1):
+            for i, result in enumerate(relevant, 1):
                 output += f"{i}. {result['title']}\n"
                 output += f"   URL: {result['url']}\n"
                 output += f"   {result['snippet']}\n\n"
 
-            self.log(f"  ↳ Found {len(results)} results via {provider_name}")
+            self.log(
+                f"  ↳ Found {len(relevant)} relevant of {len(results)} "
+                f"results via {provider_name}"
+            )
             return output
 
         detail = "; ".join(failures)
-        return f"Error searching web: all providers failed ({detail})"
+        return (
+            f"Error searching web: all providers failed ({detail})\n"
+            "No usable results were returned. Do not answer from guesswork or "
+            "invent sources: state that the search was unavailable, or retry "
+            "with different wording."
+        )
+
+    # Query words that carry no topical signal, so they are ignored when
+    # judging whether a provider actually answered the question asked.
+    _SEARCH_STOPWORDS = frozenset({
+        "a", "an", "and", "are", "as", "at", "be", "but", "by", "can", "do",
+        "does", "for", "from", "how", "in", "into", "is", "it", "its", "of",
+        "on", "or", "that", "the", "then", "there", "this", "to", "was",
+        "what", "when", "where", "which", "why", "with",
+    })
+
+    @classmethod
+    def _query_terms(cls, query: str) -> list:
+        """Distinct topical tokens of a query, preserving their order."""
+        terms = []
+        for token in re.findall(r"[a-z0-9]+", str(query or "").lower()):
+            if len(token) < 2 or token in cls._SEARCH_STOPWORDS:
+                continue
+            if token not in terms:
+                terms.append(token)
+        return terms
+
+    @staticmethod
+    def _matched_term_count(result: dict, terms: list) -> int:
+        haystack = " ".join((
+            str(result.get("title", "")),
+            str(result.get("snippet", "")),
+            str(result.get("url", "")),
+        )).lower()
+        return sum(1 for term in terms if term in haystack)
+
+    @classmethod
+    def _rank_relevant_results(cls, results: list, query: str) -> list:
+        """Drop results that do not actually address the query, best first.
+
+        When the primary provider is blocked, a keyword-matching fallback can
+        answer a completely different question - a search for "mini-swe-agent"
+        returning MINI car dealerships. Handing that back as authoritative
+        search output is worse than handing back nothing, because the model
+        cannot tell it is noise and may present it as researched fact.
+        """
+        terms = cls._query_terms(query)
+        if not terms:
+            return list(results)
+        # Short queries cannot demand two matches; longer ones must match more
+        # than a single incidental word to count as an answer.
+        required = 1 if len(terms) <= 2 else 2
+        scored = []
+        for result in results:
+            matched = cls._matched_term_count(result, terms)
+            if matched < required:
+                continue
+            # Beyond the floor, a result must match more than a quarter of the
+            # query (integer form of matched/terms > 0.25, avoiding float edge
+            # cases) unless it matches several terms outright.
+            if matched < 4 and matched * 4 <= len(terms):
+                continue
+            scored.append((matched, result))
+        # Stable sort keeps provider order among equally relevant results.
+        scored.sort(key=lambda item: item[0], reverse=True)
+        return [result for _matched, result in scored]
 
     @staticmethod
     def _browser_headers(accept: str = "text/html") -> dict:
@@ -1507,6 +1637,43 @@ class MCPToolExecutor:
 
         return results
 
+    # Bound one fetch so a huge page cannot exhaust memory, and accept the text
+    # content types documentation sites actually serve.
+    _FETCH_MAX_BYTES = 4 * 1024 * 1024
+    _TEXT_CONTENT_MARKERS = (
+        "text/html", "text/plain", "application/xhtml", "text/markdown",
+        "application/json", "application/xml", "text/xml",
+    )
+
+    @staticmethod
+    def _decode_page(raw: bytes, charset: Optional[str] = None) -> str:
+        """Decode page bytes using the declared charset, then the HTML meta tag.
+
+        Assuming UTF-8 for every page turns the curly quotes and dashes that
+        documentation sites use into mojibake when the page is really cp1252 or
+        latin-1, which then reaches the model as corrupted source text.
+        """
+        candidates = []
+        if charset:
+            candidates.append(charset)
+        # <meta charset=...> / <meta ... content="text/html; charset=...">
+        match = re.search(
+            rb"""<meta[^>]+charset=["']?\s*([a-zA-Z0-9_.:-]+)""", raw[:4096], re.IGNORECASE
+        )
+        if match:
+            candidates.append(match.group(1).decode("ascii", errors="ignore"))
+        candidates.append("utf-8")
+
+        for candidate in candidates:
+            if not candidate:
+                continue
+            try:
+                return raw.decode(candidate)
+            except (LookupError, UnicodeDecodeError):
+                continue
+        # Last resort: never fail the fetch over one undecodable byte.
+        return raw.decode("utf-8", errors="ignore")
+
     def _tool_fetch_webpage(self, url: str) -> str:
         """Fetch and extract text content from a webpage."""
         self.log(f"📄 Fetching: {url}")
@@ -1516,22 +1683,31 @@ class MCPToolExecutor:
             if not url.startswith(('http://', 'https://')):
                 url = 'https://' + url
             
-            # Create SSL context
+            # Verify certificates: a downgraded context would let any local
+            # proxy silently rewrite documentation the model then trusts.
             ctx = ssl.create_default_context()
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
-            
-            req = urllib.request.Request(url, headers={
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-            })
-            
+
+            headers = self._browser_headers(
+                'text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.5'
+            )
+            headers['Accept-Encoding'] = 'gzip, deflate'
+            req = urllib.request.Request(url, headers=headers)
+
             with urllib.request.urlopen(req, timeout=20, context=ctx) as response:
-                content_type = response.headers.get('Content-Type', '')
-                if 'text/html' not in content_type and 'text/plain' not in content_type:
+                content_type = (response.headers.get('Content-Type') or '').lower()
+                if not any(marker in content_type for marker in self._TEXT_CONTENT_MARKERS):
                     return f"Error: URL does not point to text content (got {content_type})"
-                
-                html = response.read().decode('utf-8', errors='ignore')
+                raw = response.read(self._FETCH_MAX_BYTES)
+                encoding = (response.headers.get('Content-Encoding') or '').lower()
+                charset = response.headers.get_content_charset()
+
+            # decompressobj (not gzip.decompress) so a page truncated at the
+            # byte cap still yields the part that was received.
+            if 'gzip' in encoding:
+                raw = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(raw)
+            elif 'deflate' in encoding:
+                raw = zlib.decompressobj(-zlib.MAX_WBITS).decompress(raw)
+            html = self._decode_page(raw, charset)
             
             # Extract text using simple HTML parser
             parser = SimpleHTMLTextExtractor()

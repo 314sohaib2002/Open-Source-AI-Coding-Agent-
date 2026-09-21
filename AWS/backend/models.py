@@ -47,12 +47,18 @@ def discover_model_options(credentials: BedrockCredentials) -> List[ModelPreset]
     available if the identity lacks Bedrock list permissions.
     """
     import boto3
+    from botocore.config import Config
 
     client = boto3.client(
         "bedrock",
         region_name=credentials.region,
         aws_access_key_id=credentials.access_key,
         aws_secret_access_key=credentials.secret_key,
+        config=Config(
+            connect_timeout=3,
+            read_timeout=10,
+            retries={"max_attempts": 2, "mode": "standard"},
+        ),
     )
     found = {}
 

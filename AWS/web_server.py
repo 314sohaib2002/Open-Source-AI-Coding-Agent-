@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import base64
 import binascii
+import hashlib
 import ipaddress
 import json
 import re
@@ -64,7 +65,45 @@ MAX_TOTAL_ATTACHMENT_CHARS = 16 * 1024 * 1024
 MAX_ATTACHMENTS = 20
 MAX_MESSAGE_CHARS = 200 * 1024
 PERMISSION_TIMEOUT_SECONDS = 300
-PROTOCOL_VERSION = 5
+PROTOCOL_VERSION = 6
+
+# ── Build identity ───────────────────────────────────────────────────────────
+# A long-lived server keeps serving whatever it imported at startup, so editing
+# backend/*.py has no effect until restart. PROTOCOL_VERSION only catches that
+# when the wire format changes; an ordinary bug fix leaves the version equal and
+# the stale process indistinguishable from a current one. Fingerprinting the
+# source at import and re-reading it on demand makes "the fix is on disk but not
+# in this process" visible instead of costing a debugging session.
+_SOURCE_PATTERNS = ("web_server.py", "backend/*.py", "static/*")
+
+
+def _source_fingerprint() -> str:
+    """Cheap content-independent stamp of the files this process serves."""
+    digest = hashlib.sha256()
+    for pattern in _SOURCE_PATTERNS:
+        for path in sorted(APP_DIR.glob(pattern)):
+            if not path.is_file():
+                continue
+            try:
+                info = path.stat()
+            except OSError:
+                continue
+            digest.update(path.name.encode("utf-8", "replace"))
+            digest.update(f"{int(info.st_mtime)}:{info.st_size};".encode("ascii"))
+    return digest.hexdigest()[:12]
+
+
+RUNNING_BUILD = _source_fingerprint()
+
+
+def build_status() -> Dict[str, Any]:
+    """Compare the running build against what is currently on disk."""
+    on_disk = _source_fingerprint()
+    return {
+        "build": RUNNING_BUILD,
+        "diskBuild": on_disk,
+        "stale": on_disk != RUNNING_BUILD,
+    }
 
 
 def _line_change_counts(old: str, new: str) -> tuple[int, int]:
@@ -235,6 +274,7 @@ class WebAgentSession:
         self.client = None
         self.converse_client = None
         self.credentials = None
+        self._model_options = list(MODEL_OPTIONS)
         self._permission_counter = 0
         self._permission_lock = threading.Lock()
         self._pending: Dict[int, Dict[str, Any]] = {}
@@ -289,6 +329,9 @@ class WebAgentSession:
             state["before"] != state["after"]
             or state["beforeExists"] != state["afterExists"]
         )
+        agent = getattr(self, "agent", None)
+        if changed and agent is not None:
+            agent.invalidate_environment_cache()
         try:
             display_path = str(resolved.relative_to(self.workspace)).replace("\\", "/")
         except ValueError:
@@ -316,6 +359,7 @@ class WebAgentSession:
             "historyRestored": bool(self.agent.messages),
             "agentAccess": self.agent_access,
             "context": self.agent.context_stats(),
+            **build_status(),
         }
 
     def emit_context(self) -> None:
@@ -351,6 +395,7 @@ class WebAgentSession:
         self.client = client
         self.converse_client = None
         self.credentials = credentials
+        self._model_options = list(MODEL_OPTIONS)
         self.agent.client = client
         self.emit(
             {
@@ -372,6 +417,7 @@ class WebAgentSession:
             self.client = client
             self.converse_client = None
             self.credentials = credentials
+            self._model_options = list(MODEL_OPTIONS)
             self.agent.client = client
             self.emit(
                 {
@@ -396,9 +442,15 @@ class WebAgentSession:
                 discovered = discover_model_options(credentials)
             except Exception:
                 return
+            if self.closed or self.credentials != credentials:
+                return
             merged = {item["id"]: item for item in MODEL_OPTIONS}
             merged.update({item["id"]: item for item in discovered})
-            self.emit({"type": "models", "models": list(merged.values())})
+            options = list(merged.values())
+            self._model_options = options
+            if self.converse_client is not None:
+                self.converse_client.set_model_options(options)
+            self.emit({"type": "models", "models": options})
 
         threading.Thread(target=run, daemon=True).start()
 
@@ -472,15 +524,23 @@ class WebAgentSession:
                 {"type": "error", "message": _friendly_agent_error(error, model)}
             ),
             on_complete_callback=self._chat_complete,
-            on_usage_callback=lambda incoming, outgoing: self.emit(
+            on_usage_callback=lambda incoming, outgoing, cache_read, cache_write: self.emit(
                 {
                     "type": "usage",
                     "inputTokens": incoming,
                     "outputTokens": outgoing,
+                    "cacheReadTokens": cache_read,
+                    "cacheWriteTokens": cache_write,
                 }
             ),
             on_compaction_callback=lambda result: self.emit(
                 {"type": "compacted", "automatic": True, **result}
+            ),
+            on_stream_callback=lambda value, turn: self.emit(
+                {"type": "assistant_delta", "text": str(value), "turn": turn}
+            ),
+            on_model_status_callback=lambda phase, turn: self.emit(
+                {"type": "model_status", "phase": phase, "turn": turn}
             ),
         )
 
@@ -492,6 +552,7 @@ class WebAgentSession:
             self.converse_client = BedrockConverseClient(
                 self.credentials,
                 log=lambda value: self.emit({"type": "log", "message": str(value)}),
+                model_options=self._model_options,
             )
         self.agent.client = self.converse_client
 
@@ -516,12 +577,20 @@ class WebAgentSession:
         def run() -> None:
             try:
                 result = self.agent.compact_history(model, force=True)
-                if result.get("inputTokens") or result.get("outputTokens"):
+                if any(
+                    result.get(key)
+                    for key in (
+                        "inputTokens", "outputTokens",
+                        "cacheReadTokens", "cacheWriteTokens",
+                    )
+                ):
                     self.emit(
                         {
                             "type": "usage",
                             "inputTokens": result.get("inputTokens", 0),
                             "outputTokens": result.get("outputTokens", 0),
+                            "cacheReadTokens": result.get("cacheReadTokens", 0),
+                            "cacheWriteTokens": result.get("cacheWriteTokens", 0),
                         }
                     )
                 self.emit({"type": "compacted", "automatic": False, **result})
@@ -701,7 +770,7 @@ async def favicon():
 
 @app.get("/health", include_in_schema=False)
 async def health():
-    return JSONResponse({"ok": True, "provider": "aws-bedrock"})
+    return JSONResponse({"ok": True, "provider": "aws-bedrock", **build_status()})
 
 
 async def _send_events(websocket: WebSocket, outbox: asyncio.Queue) -> None:

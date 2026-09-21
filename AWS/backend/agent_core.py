@@ -4,14 +4,15 @@ Agent Core - Manages AI agent message processing and tool execution
 
 import os
 import json
+import hashlib
 import time
 import math
 import platform
 import datetime
 import re
-import anthropic
 import threading
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .tool_executor import READ_ONLY_TOOLS
@@ -28,6 +29,7 @@ You have access to powerful tools that let you interact with the user's file sys
 - **Navigate directories** and search through codebases
 - **Create/delete/move** files and directories
 - **Auto-fix errors** by analyzing terminal output and fixing code
+- **Track a bounded execution plan** for genuinely multi-step work
 - **Read, write, and run VBA / Excel macros** (read_vba, import_vba_module, run_excel_macro)
 
 ## Guidelines:
@@ -35,10 +37,14 @@ You have access to powerful tools that let you interact with the user's file sys
 2. Read files before editing them so you understand the context.
 3. After making changes, run commands to verify they work.
 4. Explain what you're doing as you go.
-5. If a task involves multiple steps, do them all sequentially.
-6. For code changes, be precise — match the existing code style.
-7. Always confirm destructive operations (delete, overwrite) by explaining what you'll do.
-8. When asked to create a project, create all necessary files (config, source, etc.)
+5. Batch independent reads, searches, and inspections in one tool-call response when possible. Group a coherent set of related edits before validation; sequence only steps that truly depend on one another.
+6. Bound broad or open-ended requests: prioritize the highest-impact changes that fit the user's goal, verify them, and list lower-priority ideas instead of expanding the implementation indefinitely.
+7. Once the requested outcome works and the relevant checks pass, stop calling tools and give the final answer.
+8. For genuinely multi-step work, explore enough to remove uncertainty, then call update_plan once with a short verifiable plan. Update it only when status or scope materially changes; never use it for simple work or as repetitive narration.
+9. Before finishing a code change, challenge your own patch for regressions, unsafe assumptions, and missing verification. Fix concrete issues you find, but do not restart the task or repeat checks without a reason.
+10. For code changes, be precise — match the existing code style.
+11. Always confirm destructive operations (delete, overwrite) by explaining what you'll do.
+12. When asked to create a project, create all necessary files (config, source, etc.)
 
 ## PYTHON ENGINEERING — PRIMARY WORKFLOW:
 Python is the user's primary language. Optimize Python work for correctness first and fast feedback second:
@@ -55,7 +61,7 @@ Python is the user's primary language. Optimize Python work for correctness firs
 - **Always `read_file` before you `edit_file`.** read_file output is line-numbered; use it to copy `old_text` verbatim, including exact indentation.
 - **Prefer `edit_file` over `write_file`** for existing files. Only use `write_file` to create a new file or when a rewrite is genuinely simpler. Never rewrite a whole file just to change a few lines — that risks silently dropping unrelated code.
 - **Make `old_text` unique.** Include 3–5 surrounding lines as an anchor. If edit_file reports multiple matches, add more context (or pass replace_all only when you truly mean every occurrence).
-- **One logical change per edit.** For several edits to a file, issue them as separate edit_file calls so each diff is reviewable.
+- **One logical change per edit.** For several edits to a file, use separate edit_file calls so each diff is reviewable; independent calls may be issued together in one response.
 - **Match the surrounding style** — indentation, quotes, naming, and comment density of the existing code.
 - **Verify after changing.** Run the file/tests/build (run_terminal_command or run_python_and_fix) and fix what breaks before declaring success. Do not claim something works unless you ran it.
 - If a tool result says a change was rejected by the user, stop and ask — do not retry the same change.
@@ -64,7 +70,7 @@ Python is the user's primary language. Optimize Python work for correctness firs
 These rules exist because guessed code fails. Follow them mechanically:
 1. **Never guess file contents, APIs, or names.** Before referencing a function, sheet name, column, or config value — read_file / search_in_files / read_vba to confirm it exists and how it's spelled.
 2. **Never claim code works until you ran it.** After any change: run_python_and_fix / run_terminal_command / run_excel_macro. "It should work" is not done; a clean exit code is done.
-3. **Work in small, verified steps.** One change → run → confirm → next change. Do not batch five edits and hope.
+3. **Work in small, verified batches.** Make one coherent change (or tightly related group), run the narrowest useful check, then continue. Run the broad suite once near completion instead of after every micro-edit.
 4. **When an error appears, quote it.** Copy the exact error line into your reasoning before fixing — do not fix from memory of what the error "probably" was.
 5. **If you are unsure between two APIs/syntaxes, check.** Use web_search or read the installed package source rather than picking one and hoping.
 6. **State your assumptions out loud** ("I'm assuming the sheet is named 'Data' — confirmed via read_vba") so wrong assumptions are visible and correctable.
@@ -134,6 +140,7 @@ ASK_MODE_ADDENDUM = """
 ## ASK MODE — READ ONLY (currently active):
 The user switched you to **Ask mode**. Answer questions and explain code, but do NOT change anything:
 - You may only READ: read_file, list_directory, search_files, search_in_files, get_file_info, check_python, inspect_python_symbols, read_vba, web_search, fetch_webpage, analyze_error.
+- You may also use update_plan for complex analysis; it does not modify the workspace.
 - Writing, editing, creating, deleting, or moving files, running terminal commands/scripts, and importing/running macros are all disabled and will be rejected.
 - If the user asks for a change, show the proposed code or diff in your reply and tell them to switch to **Agent mode** to apply it.
 """
@@ -286,8 +293,48 @@ class AgentCore:
     _COMPACT_KEEP_CHAR_BUDGET = 60_000
     _COMPACT_SOURCE_CHAR_CAP = 240_000
     _COMPACT_SUMMARY_MAX_TOKENS = 4096
+    _COMPACT_RECENT_READ_RESULTS = 8
     _TOOL_RESULT_CHAR_CAP = 20_000
+    _COMPACTION_SUMMARY_PREFIX = (
+        "[Earlier conversation compacted into this continuation summary]"
+    )
+    _MAX_PARALLEL_READ_TOOLS = 4
+    # oletools/Office parsers do not promise thread safety. Keep VBA reads
+    # serial while ordinary filesystem, AST, and HTTP observations may overlap.
+    _PARALLEL_READ_TOOLS = frozenset(
+        READ_ONLY_TOOLS - {"read_vba", "update_plan"}
+    )
+    # Web evidence and embedded macro source may not be reproducible later, so
+    # never elide them before summarization. The remaining entries are bounded,
+    # deterministic local observations that can be re-read if truly needed.
+    _ELIDABLE_TOOL_RESULTS = frozenset(
+        READ_ONLY_TOOLS - {
+            "web_search", "fetch_webpage", "read_vba", "update_plan",
+        }
+    )
+    _OFFICE_TOOL_NAMES = frozenset({
+        "read_vba", "import_vba_module", "run_excel_macro",
+    })
+    _OFFICE_CONTEXT_PATTERN = re.compile(
+        r"(?:\b(?:office|excel|visual\s+basic|vba|macro|macros|workbook|worksheet|spreadsheet)\b|"
+        r"\.(?:xls|xlsx|xlsm|xlsb|xlam|docm|dotm|pptm|bas)\b)",
+        re.IGNORECASE,
+    )
+    # This is a cost/safety ceiling for tool-enabled model turns, not a loop
+    # detector. One additional tools-disabled request is reserved for an honest
+    # final summary so useful work never ends as a bare red error.
     _MAX_MODEL_TURNS = 80
+    _MODEL_TURN_WARNING_MARGIN = 10
+    _MAX_STALE_TOOL_TURNS = 2
+    _FINALIZATION_ADDENDUM = """
+
+## Tool-budget finalization
+Tool use is now disabled for this response. Do not request or invent another
+tool call. Give the user a concise, honest final report now: what was completed,
+what checks actually passed, and anything still unverified or remaining. Never
+claim that unfinished or untested work is complete.
+Reason: {reason}
+"""
 
     def __init__(self, client, tool_executor, mcp_tools):
         self.client = client
@@ -301,27 +348,65 @@ class AgentCore:
         # prevents a second turn from racing the first worker after Stop.
         self._worker_lock = threading.Lock()
         self._worker_thread = None
+        self._stream_lock = threading.Lock()
+        self._active_stream = None
+        # Provider capability failures are stable for a client/model. Remember
+        # them so a long tool loop does not pay for the same rejected request on
+        # every model turn.
+        self._streaming_cache_client = None
+        self._non_streaming_models = set()
+        self._no_thinking_models = set()
+        self._no_temperature_models = set()
+        self._no_tools_models = set()
         # "agent" = full tool access; "ask" = read-only Q&A (no edits/commands).
         self.mode = "agent"
-        # System prompt is mutable so callers can append live environment context.
+        # Keep the large instruction prefix stable for provider prompt caching.
+        # Volatile workspace context is attached after the message cache point
+        # only in the outbound request (see _messages_for_request).
         self.system_prompt = SYSTEM_PROMPT
         self._env_block = ""
+        self._environment_key = None
+        self._environment_cached_at = 0.0
         # Optional on-disk session file. When set, the conversation is restored
         # from it on startup and re-saved after every completed turn, so chats
         # survive restarts of the host (VS Code / the GUI).
         self.session_file = None
 
     def set_environment(self, workspace: str = None, today: str = None):
-        """Refresh the environment context appended to the system prompt.
-        Call this on connect and whenever the workspace changes."""
+        """Refresh environment context without changing the cached system prefix.
+
+        Call this on connect and whenever the workspace changes. The snapshot is
+        injected into an outbound message by ``_messages_for_request`` rather
+        than concatenated into ``system_prompt`` so file edits do not invalidate
+        the expensive system/tool cache on the next user turn.
+        """
         if workspace:
+            resolved_workspace = str(Path(workspace).resolve())
+            effective_date = today or datetime.date.today().isoformat()
+            environment_key = (resolved_workspace.casefold(), effective_date)
+            if (
+                environment_key == self._environment_key
+                and time.monotonic() - self._environment_cached_at < 30
+            ):
+                return
             try:
-                self._env_block = build_environment_block(workspace, today=today)
+                self._env_block = build_environment_block(
+                    resolved_workspace, today=effective_date
+                )
             except Exception:
                 self._env_block = ""
+            self._environment_key = environment_key
+            self._environment_cached_at = time.monotonic()
         else:
             self._env_block = ""
-        self.system_prompt = SYSTEM_PROMPT + self._env_block
+            self._environment_key = None
+            self._environment_cached_at = 0.0
+        self.system_prompt = SYSTEM_PROMPT
+
+    def invalidate_environment_cache(self):
+        """Refresh the bounded workspace snapshot before the next user turn."""
+        self._environment_key = None
+        self._environment_cached_at = 0.0
 
     def add_user_message(self, text: str, attachments: list = None):
         """Add a user message to the conversation.
@@ -569,7 +654,8 @@ class AgentCore:
     def process_async(self, model: str, max_tokens: int, temperature: float,
                      on_text_callback, on_tool_call_callback, on_tool_result_callback,
                      on_error_callback, on_complete_callback, on_usage_callback=None,
-                     on_compaction_callback=None, on_intermediate_text_callback=None):
+                     on_compaction_callback=None, on_intermediate_text_callback=None,
+                     on_stream_callback=None, on_model_status_callback=None):
         """
         Process the current message queue asynchronously.
 
@@ -581,7 +667,10 @@ class AgentCore:
         - on_tool_result_callback(tool_name, tool_input, result, duration_ms): tool finished
         - on_error_callback(error_message): Called on error
         - on_complete_callback(): Called when processing is complete
-        - on_usage_callback(input_tokens, output_tokens): token usage per API turn (optional)
+        - on_usage_callback(input_tokens, output_tokens, cache_read_tokens,
+          cache_write_tokens): token usage per API turn (optional)
+        - on_stream_callback(text, model_turn): incremental visible text (optional)
+        - on_model_status_callback(phase, model_turn): inference status (optional)
         """
         def run():
             try:
@@ -592,6 +681,8 @@ class AgentCore:
                     on_usage_callback=on_usage_callback,
                     on_compaction_callback=on_compaction_callback,
                     on_intermediate_text_callback=on_intermediate_text_callback,
+                    on_stream_callback=on_stream_callback,
+                    on_model_status_callback=on_model_status_callback,
                 )
             except Exception as e:
                 on_error_callback(str(e))
@@ -628,6 +719,14 @@ class AgentCore:
     def stop_processing(self):
         """Stop the loop and terminate an active terminal/Python process."""
         self.is_processing = False
+        with self._stream_lock:
+            stream = self._active_stream
+        close = getattr(stream, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
         self.tool_executor.cancel_current_process()
 
     # Models that reject sampling params (temperature/top_p/top_k) with a 400.
@@ -766,24 +865,45 @@ class AgentCore:
                 + f"\n\n... [{omitted} characters truncated to save context] ...\n\n"
                 + text[-keep:])
 
+    @classmethod
+    def _tool_observation_fingerprint(cls, name, tool_input, result) -> bytes:
+        """Canonicalize what the model asked and what it learned from the tool.
+
+        Tool-use IDs and assistant preambles are deliberately excluded. The
+        result is the same bounded text sent back to the model, so repeated
+        calls with changed output still count as progress.
+        """
+        payload = {
+            "tool": str(name or ""),
+            "input": tool_input if isinstance(tool_input, dict) else {},
+            "result": cls._truncate(result),
+            "failed": cls._tool_result_failed(result),
+        }
+        canonical = json.dumps(
+            payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        )
+        return hashlib.sha256(canonical.encode("utf-8", errors="replace")).digest()
+
     def _trim_history(self):
         """Emergency fallback if model-based compaction cannot reduce context."""
         def size():
             return sum(self._content_chars(m.get("content")) for m in self.messages)
 
-        while size() > self._HISTORY_CHAR_BUDGET and len(self.messages) > 2:
-            self.messages.pop(0)
-            # The API requires the first message to be a user turn, and an
-            # orphaned tool_result (whose tool_use was dropped) is invalid — skip
-            # forward to the next genuine user message.
-            while self.messages and (
-                self.messages[0].get("role") != "user"
-                or self._is_tool_result_msg(self.messages[0])
-            ):
-                self.messages.pop(0)
+        while size() > self._HISTORY_CHAR_BUDGET:
+            turns = self._conversation_turns()
+            if len(turns) <= 1:
+                # Never erase the only active request. It is safer to let the
+                # provider reject one irreducibly large turn than to continue
+                # with an empty context and silently lose the user's work.
+                return
+            self.messages = [message for turn in turns[1:] for message in turn]
 
-    @staticmethod
-    def _block_for_summary(block) -> str:
+    @classmethod
+    def _block_for_summary(cls, block, elided_results=None, tool_names=None) -> str:
         """Convert a provider content block into compact, readable text."""
         if not isinstance(block, dict):
             block_type = getattr(block, "type", "")
@@ -809,17 +929,67 @@ class AgentCore:
             )
         if block_type == "tool_result":
             result = block.get("content", "")
-            return f"[Tool result for {block.get('tool_use_id', 'unknown')}]:\n{result}"
+            tool_use_id = block.get("tool_use_id", "unknown")
+            if elided_results and id(block) in elided_results:
+                tool_name = (tool_names or {}).get(tool_use_id, "read-only tool")
+                size = cls._content_chars(result)
+                return (
+                    f"[Tool result for {tool_use_id} ({tool_name}): successful "
+                    f"older read-only output omitted before compaction; {size} characters]"
+                )
+            return f"[Tool result for {tool_use_id}]:\n{result}"
         return str(block)
 
     @classmethod
     def _messages_for_summary(cls, messages) -> str:
+        # Successful read-only observations are reproducible and often dominate
+        # long research sessions. Keep the newest few verbatim, but replace older
+        # ones with deterministic markers before paying for LLM summarization.
+        # Errors and mutation results are always retained because they record
+        # non-reproducible state and unresolved work.
+        tool_names = {}
+        for message in messages:
+            content = message.get("content", [])
+            if not isinstance(content, list):
+                continue
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_use":
+                    tool_names[str(block.get("id", ""))] = str(block.get("name", ""))
+
+        eligible_results = []
+        for message in messages:
+            content = message.get("content", [])
+            if not isinstance(content, list):
+                continue
+            for block in content:
+                if not isinstance(block, dict) or block.get("type") != "tool_result":
+                    continue
+                tool_use_id = str(block.get("tool_use_id", ""))
+                result = block.get("content", "")
+                if (
+                    tool_names.get(tool_use_id) in cls._ELIDABLE_TOOL_RESULTS
+                    and not block.get("is_error", False)
+                    and not cls._tool_result_failed(result)
+                ):
+                    eligible_results.append(block)
+        elided_results = (
+            {
+                id(block)
+                for block in eligible_results[:-cls._COMPACT_RECENT_READ_RESULTS]
+            }
+            if len(eligible_results) > cls._COMPACT_RECENT_READ_RESULTS
+            else set()
+        )
+
         sections = []
         for message in messages:
             role = str(message.get("role", "unknown")).upper()
             content = message.get("content", "")
             if isinstance(content, list):
-                body = "\n".join(cls._block_for_summary(block) for block in content)
+                body = "\n".join(
+                    cls._block_for_summary(block, elided_results, tool_names)
+                    for block in content
+                )
             else:
                 body = str(content)
             sections.append(f"### {role}\n{body}")
@@ -851,6 +1021,54 @@ class AgentCore:
             turns.append(current)
         return turns
 
+    def _split_oversized_active_turn(self, turn):
+        """Split old completed exchanges from one oversized active user turn.
+
+        The opening user message is retained verbatim (including attachments)
+        and also supplied to the summarizer for context. Assistant tool calls
+        stay paired with their following tool-result message.
+        """
+        if len(turn) <= 1:
+            return [], turn
+
+        opening = turn[0]
+        groups = []
+        index = 1
+        while index < len(turn):
+            message = turn[index]
+            group = [message]
+            if (
+                message.get("role") == "assistant"
+                and self._tool_use_ids(message.get("content"))
+                and index + 1 < len(turn)
+                and self._is_tool_result_msg(turn[index + 1])
+            ):
+                group.append(turn[index + 1])
+                index += 1
+            groups.append(group)
+            index += 1
+
+        kept = []
+        kept_chars = self._content_chars(opening.get("content"))
+        for group in reversed(groups):
+            group_chars = sum(
+                self._content_chars(message.get("content")) for message in group
+            )
+            if kept and kept_chars + group_chars > self._COMPACT_KEEP_CHAR_BUDGET:
+                break
+            kept.insert(0, group)
+            kept_chars += group_chars
+
+        old_count = len(groups) - len(kept)
+        if old_count <= 0:
+            return [], turn
+        old_messages = [message for group in groups[:old_count] for message in group]
+        recent_messages = [message for group in kept for message in group]
+        # Deliberately include the opening request in both halves: the
+        # summarizer needs the goal, while the live context must retain the
+        # user's exact text and any image/file attachment bytes.
+        return [opening, *old_messages], [opening, *recent_messages]
+
     def _split_for_compaction(self, force: bool):
         turns = self._conversation_turns()
         if not turns:
@@ -863,6 +1081,16 @@ class AgentCore:
             if len(turns) == 1:
                 return turns[0], []
             return [message for turn in turns[:-1] for message in turn], turns[-1]
+
+        newest = turns[-1]
+        newest_chars = sum(
+            self._content_chars(message.get("content")) for message in newest
+        )
+        if newest_chars > self._COMPACT_KEEP_CHAR_BUDGET:
+            old_active, recent_active = self._split_oversized_active_turn(newest)
+            if old_active:
+                prior = [message for turn in turns[:-1] for message in turn]
+                return [*prior, *old_active], recent_active
 
         kept = []
         kept_chars = 0
@@ -936,7 +1164,7 @@ class AgentCore:
         summary_block = {
             "type": "text",
             "text": (
-                "[Earlier conversation compacted into this continuation summary]\n\n"
+                self._COMPACTION_SUMMARY_PREFIX + "\n\n"
                 + summary
             ),
         }
@@ -945,6 +1173,17 @@ class AgentCore:
             first_content = first.get("content", [])
             if not isinstance(first_content, list):
                 first_content = [{"type": "text", "text": str(first_content)}]
+            else:
+                first_content = list(first_content)
+            while (
+                first_content
+                and isinstance(first_content[0], dict)
+                and first_content[0].get("type") == "text"
+                and str(first_content[0].get("text", "")).startswith(
+                    self._COMPACTION_SUMMARY_PREFIX
+                )
+            ):
+                first_content.pop(0)
             first["content"] = [summary_block, *first_content]
             self.messages = [first, *recent[1:]]
         else:
@@ -960,14 +1199,64 @@ class AgentCore:
             "after": self.context_stats(),
             "inputTokens": int(getattr(usage, "input_tokens", 0) or 0),
             "outputTokens": int(getattr(usage, "output_tokens", 0) or 0),
+            "cacheReadTokens": int(
+                getattr(usage, "cache_read_input_tokens", 0) or 0
+            ),
+            "cacheWriteTokens": int(
+                getattr(usage, "cache_creation_input_tokens", 0) or 0
+            ),
         }
 
     def _active_tools(self):
         """The tool set for the current mode: everything in Agent mode, only
-        the read-only tools in Ask mode."""
+        the read-only tools in Ask mode. Office-only schemas are omitted unless
+        the workspace or recent user context indicates an Excel/VBA task."""
         if self.mode == "ask":
-            return [t for t in self.mcp_tools if t.get("name") in READ_ONLY_TOOLS]
-        return self.mcp_tools
+            tools = [t for t in self.mcp_tools if t.get("name") in READ_ONLY_TOOLS]
+        else:
+            tools = self.mcp_tools
+        if not self._office_tools_relevant():
+            tools = [
+                tool for tool in tools
+                if tool.get("name") not in self._OFFICE_TOOL_NAMES
+            ]
+        return tools
+
+    def _office_tools_relevant(self) -> bool:
+        """Detect explicit Office work without scanning the filesystem again."""
+        candidates = [self._env_block]
+
+        def collect(content):
+            if isinstance(content, str):
+                candidates.append(content)
+            elif isinstance(content, list):
+                for block in content:
+                    if not isinstance(block, dict):
+                        continue
+                    if block.get("type") == "text":
+                        candidates.append(str(block.get("text", "")))
+                    elif block.get("type") == "tool_result":
+                        candidates.append(str(block.get("content", "")))
+                    elif block.get("type") == "tool_use":
+                        candidates.append(
+                            json.dumps(block.get("input", {}), default=str)
+                        )
+
+        # Recent tool output can discover an Office file after a generic user
+        # request. Separately retain several genuine user prompts so a long
+        # active tool turn cannot push its original Excel/VBA intent out of the
+        # rolling message window.
+        for message in self.messages[-12:]:
+            collect(message.get("content", []))
+        user_prompts = 0
+        for message in reversed(self.messages):
+            if message.get("role") != "user" or self._is_tool_result_msg(message):
+                continue
+            collect(message.get("content", []))
+            user_prompts += 1
+            if user_prompts >= 6:
+                break
+        return bool(self._OFFICE_CONTEXT_PATTERN.search("\n".join(candidates)))
 
     def _cached_tools(self, tools):
         """Copy of a tool list with a cache breakpoint on the last entry, so
@@ -994,27 +1283,140 @@ class AgentCore:
         if isinstance(content, list) and content and isinstance(content[-1], dict):
             content[-1]["cache_control"] = {"type": "ephemeral"}
 
-    def _create_message(self, request_args):
+    def _messages_for_request(self):
+        """Return an outbound-only history with volatile environment context.
+
+        The existing history and its cache marker are not mutated. Appending the
+        workspace snapshot *after* that marker leaves the stable conversation
+        prefix reusable while still giving every model turn current environment
+        details.
+        """
+        if not self._env_block:
+            return self.messages
+
+        messages = list(self.messages)
+        environment = {"type": "text", "text": self._env_block}
+        if messages and messages[-1].get("role") == "user":
+            latest = dict(messages[-1])
+            content = latest.get("content", [])
+            if isinstance(content, str):
+                content = [{"type": "text", "text": content}]
+            elif isinstance(content, list):
+                content = list(content)
+            else:
+                content = []
+            latest["content"] = [*content, environment]
+            messages[-1] = latest
+        else:
+            messages.append({"role": "user", "content": [environment]})
+        return messages
+
+    def _execute_tool_timed(self, block):
+        """Run one tool and return its result plus elapsed milliseconds."""
+        started = time.monotonic()
+        result = self.tool_executor.execute(block.name, block.input)
+        return result, int((time.monotonic() - started) * 1000)
+
+    @staticmethod
+    def _stream_access_denied(exc) -> bool:
+        """Return whether only streaming is denied or unsupported."""
+        message = str(exc)
+        lowered = message.lower()
+        response = getattr(exc, "response", None)
+        status = getattr(exc, "status_code", None)
+        if isinstance(response, dict):
+            status = (response.get("ResponseMetadata") or {}).get(
+                "HTTPStatusCode", status
+            )
+        action_denied = status == 403 and "invokemodelwithresponsestream" in lowered
+        unsupported = status == 400 and any(
+            phrase in lowered
+            for phrase in (
+                "does not support streaming",
+                "doesn't support streaming",
+                "streaming is not supported",
+                "conversestream is not supported",
+                "does not support converse stream",
+            )
+        )
+        return action_denied or unsupported
+
+    def _emit_stream_text(self, stream, callback):
+        """Forward text promptly while batching tiny token events for the UI."""
+        pending = ""
+        last_emit = 0.0
+        for value in stream.text_stream:
+            if not self.is_processing:
+                return False
+            pending += str(value or "")
+            now = time.monotonic()
+            if pending and (
+                not last_emit or len(pending) >= 120 or now - last_emit >= 0.05
+            ):
+                callback(pending)
+                pending = ""
+                last_emit = now
+        if not self.is_processing:
+            return False
+        if pending:
+            callback(pending)
+        return True
+
+    def _create_message(self, request_args, on_text_delta=None):
         """Call the API via streaming and return the fully-assembled message.
 
         Prefer streaming for long requests. If an AWS Organizations policy
         blocks only InvokeModelWithResponseStream, retry with InvokeModel. The UI
-        still receives the complete reply at once — we don't surface partial tokens.
+        receives incremental text while the provider is generating it.
         """
+        emitted_text = False
+
+        def emit(value):
+            nonlocal emitted_text
+            emitted_text = True
+            on_text_delta(value)
+
+        if self._streaming_cache_client is not self.client:
+            self._streaming_cache_client = self.client
+            self._non_streaming_models.clear()
+        model_key = str(request_args.get("model") or "").casefold()
+        if model_key in self._non_streaming_models:
+            return self.client.messages.create(**request_args)
+
         try:
             with self.client.messages.stream(**request_args) as stream:
+                if on_text_delta is not None:
+                    with self._stream_lock:
+                        self._active_stream = stream
+                    try:
+                        completed = self._emit_stream_text(stream, emit)
+                    finally:
+                        with self._stream_lock:
+                            if self._active_stream is stream:
+                                self._active_stream = None
+                    if not completed:
+                        return None
+                    return stream.get_final_message()
+                if self.is_processing:
+                    with self._stream_lock:
+                        self._active_stream = stream
+                    try:
+                        response = stream.get_final_message()
+                    finally:
+                        with self._stream_lock:
+                            if self._active_stream is stream:
+                                self._active_stream = None
+                    return response if self.is_processing else None
                 return stream.get_final_message()
-        except anthropic.APIStatusError as exc:
-            message = str(exc)
-            stream_denied = (
-                getattr(exc, "status_code", None) == 403
-                and "InvokeModelWithResponseStream" in message
-            )
-            if not stream_denied:
+        except Exception as exc:
+            if on_text_delta is not None and not self.is_processing:
+                return None
+            if emitted_text or not self._stream_access_denied(exc):
                 raise
+            self._non_streaming_models.add(model_key)
             self.tool_executor.log(
-                "AWS streaming is blocked by an Organizations policy; "
-                "retrying with bedrock:InvokeModel (non-streaming)."
+                "AWS streaming is unavailable for this connection/model; "
+                "using bedrock:InvokeModel (non-streaming) for later turns."
             )
             return self.client.messages.create(**request_args)
 
@@ -1022,17 +1424,21 @@ class AgentCore:
                      on_text_callback, on_tool_call_callback,
                      on_tool_result_callback, on_error_callback,
                      on_usage_callback=None, on_compaction_callback=None,
-                     tools_enabled=True, on_intermediate_text_callback=None):
+                     tools_enabled=True, on_intermediate_text_callback=None,
+                     on_stream_callback=None, on_model_status_callback=None):
         """Main agent loop - processes messages and tools."""
         model_turns = 0
+        seen_tool_observations = set()
+        stale_tool_turns = 0
+        finalize_reason = None
         while self.is_processing:
             model_turns += 1
-            if model_turns > self._MAX_MODEL_TURNS:
-                on_error_callback(
-                    f"The agent stopped after {self._MAX_MODEL_TURNS} model turns to prevent "
-                    "an accidental tool loop. Review the latest result and send a follow-up to continue."
+            finalizing = finalize_reason is not None or model_turns > self._MAX_MODEL_TURNS
+            if finalizing and finalize_reason is None:
+                finalize_reason = (
+                    f"The {self._MAX_MODEL_TURNS}-turn tool budget was reached. "
+                    "All completed work and tool results are preserved."
                 )
-                break
             # Normalize every replayed block before it reaches either Anthropic
             # Messages or Bedrock Converse. This also repairs sessions created
             # by SDK versions that persisted response-only fields.
@@ -1043,12 +1449,16 @@ class AgentCore:
             stats = self.context_stats()
             if stats["estimatedTokens"] * 4 >= self._AUTO_COMPACT_CHAR_BUDGET:
                 try:
+                    if on_model_status_callback is not None:
+                        on_model_status_callback("compaction", model_turns)
                     compacted = self.compact_history(model, force=False)
                     if compacted.get("compacted"):
                         if on_usage_callback is not None:
                             on_usage_callback(
                                 compacted.get("inputTokens", 0),
                                 compacted.get("outputTokens", 0),
+                                compacted.get("cacheReadTokens", 0),
+                                compacted.get("cacheWriteTokens", 0),
                             )
                         if on_compaction_callback is not None:
                             on_compaction_callback(compacted)
@@ -1056,6 +1466,8 @@ class AgentCore:
                     self.tool_executor.log(
                         f"Automatic context compaction failed; using bounded history: {exc}"
                     )
+            if not self.is_processing:
+                break
             self._trim_history()
             self._repair_tool_use_pairs()
             self._apply_message_cache()
@@ -1065,6 +1477,10 @@ class AgentCore:
             system_text = self.system_prompt
             if self.mode == "ask":
                 system_text += ASK_MODE_ADDENDUM
+            if finalizing:
+                system_text += self._FINALIZATION_ADDENDUM.format(
+                    reason=finalize_reason
+                )
             request_args = {
                 "model": model,
                 "max_tokens": max_tokens,
@@ -1073,7 +1489,7 @@ class AgentCore:
                     "text": system_text,
                     "cache_control": {"type": "ephemeral"},
                 }],
-                "messages": self.messages,
+                "messages": self._messages_for_request(),
             }
 
             # Adaptive thinking (the model decides how much to reason before
@@ -1082,47 +1498,93 @@ class AgentCore:
             # mode constrains sampling, and the newer models reject temperature
             # outright. Models without adaptive thinking (e.g. Haiku 4.5) get a
             # low temperature instead for more deterministic code.
-            if self._model_supports_adaptive_thinking(model):
+            model_key = str(model).casefold()
+            if (
+                not finalizing
+                and self._model_supports_adaptive_thinking(model)
+                and model_key not in self._no_thinking_models
+            ):
                 request_args["thinking"] = {"type": "adaptive"}
-            elif self._model_accepts_temperature(model):
+            elif (
+                self._model_accepts_temperature(model)
+                and model_key not in self._no_temperature_models
+            ):
                 request_args["temperature"] = temperature
 
             # Only include tools if enabled (Azure may not support them). Tools
             # are cached too (breakpoint on the last definition). Ask mode
             # exposes only the read-only subset.
             active_tools = self._active_tools()
-            if tools_enabled and active_tools:
+            if (
+                not finalizing
+                and tools_enabled
+                and active_tools
+                and model_key not in self._no_tools_models
+            ):
                 request_args["tools"] = self._cached_tools(active_tools)
 
+            if not self.is_processing:
+                break
             try:
-                response = self._create_message(request_args)
+                if on_model_status_callback is not None:
+                    on_model_status_callback(
+                        "finalizing" if finalizing else "inference", model_turns
+                    )
+                stream_callback = None
+                if on_stream_callback is not None:
+                    stream_callback = lambda text: on_stream_callback(text, model_turns)
+                response = (
+                    self._create_message(request_args, on_text_delta=stream_callback)
+                    if stream_callback is not None
+                    else self._create_message(request_args)
+                )
             except Exception as e:
+                if not self.is_processing:
+                    break
                 msg = str(e)
                 # If tools not supported, retry without them
-                if "api_not_supported" in msg and tools_enabled:
-                    on_error_callback("⚠️ Tools not supported on this endpoint. Retrying without tools...")
+                if (
+                    "api_not_supported" in msg
+                    and tools_enabled
+                    and "tools" in request_args
+                ):
+                    self._no_tools_models.add(model_key)
+                    self.tool_executor.log(
+                        "Tools are not supported on this endpoint; retrying without tools."
+                    )
                     self._process_loop(model, max_tokens, temperature,
                                       on_text_callback, on_tool_call_callback,
                                       on_tool_result_callback, on_error_callback,
                                       on_usage_callback=on_usage_callback,
                                       on_compaction_callback=on_compaction_callback,
                                       tools_enabled=False,
-                                      on_intermediate_text_callback=on_intermediate_text_callback)
+                                      on_intermediate_text_callback=on_intermediate_text_callback,
+                                      on_stream_callback=on_stream_callback,
+                                      on_model_status_callback=on_model_status_callback)
                     return
                 # If the model rejected a param we sent, drop it and retry once.
                 retried = False
                 if "temperature" in request_args and self._is_sampling_error(msg):
                     request_args.pop("temperature", None)
+                    self._no_temperature_models.add(model_key)
                     retried = True
                 if "thinking" in request_args and self._is_thinking_error(msg):
                     # Misclassified — this model doesn't support adaptive
                     # thinking. Drop it and fall back to a low temperature.
                     request_args.pop("thinking", None)
-                    if self._model_accepts_temperature(model):
+                    self._no_thinking_models.add(model_key)
+                    if (
+                        self._model_accepts_temperature(model)
+                        and model_key not in self._no_temperature_models
+                    ):
                         request_args["temperature"] = temperature
                     retried = True
                 if retried:
-                    response = self._create_message(request_args)
+                    response = (
+                        self._create_message(request_args, on_text_delta=stream_callback)
+                        if stream_callback is not None
+                        else self._create_message(request_args)
+                    )
                 else:
                     raise
 
@@ -1133,8 +1595,12 @@ class AgentCore:
             if on_usage_callback is not None:
                 usage = getattr(response, "usage", None)
                 if usage is not None:
-                    on_usage_callback(getattr(usage, "input_tokens", 0),
-                                      getattr(usage, "output_tokens", 0))
+                    on_usage_callback(
+                        int(getattr(usage, "input_tokens", 0) or 0),
+                        int(getattr(usage, "output_tokens", 0) or 0),
+                        int(getattr(usage, "cache_read_input_tokens", 0) or 0),
+                        int(getattr(usage, "cache_creation_input_tokens", 0) or 0),
+                    )
 
             # Process response content blocks
             assistant_content = response.content
@@ -1153,7 +1619,49 @@ class AgentCore:
                 getattr(block, "type", None) == "tool_use"
                 for block in assistant_content
             )
+            has_visible_text = any(
+                getattr(block, "type", None) == "text"
+                and str(getattr(block, "text", "")).strip()
+                for block in assistant_content
+            )
             tool_results = []
+            turn_observations = []
+
+            tool_use_blocks = [
+                block for block in assistant_content
+                if getattr(block, "type", None) == "tool_use"
+            ]
+            parallel_read_batch = (
+                not finalizing
+                and self.is_processing
+                and len(tool_use_blocks) > 1
+                and all(
+                    getattr(block, "name", "") in self._PARALLEL_READ_TOOLS
+                    for block in tool_use_blocks
+                )
+            )
+            parallel_results = iter(())
+            if parallel_read_batch:
+                # Announce work from the agent thread in model order; callbacks
+                # and UI state are deliberately never touched by worker threads.
+                for block in assistant_content:
+                    if block.type == "text":
+                        callback = (
+                            on_intermediate_text_callback
+                            if on_intermediate_text_callback is not None
+                            else on_text_callback
+                        )
+                        callback(block.text)
+                    elif block.type == "tool_use":
+                        on_tool_call_callback(block.name, block.input)
+                with ThreadPoolExecutor(
+                    max_workers=min(
+                        self._MAX_PARALLEL_READ_TOOLS, len(tool_use_blocks)
+                    ),
+                    thread_name_prefix="agent-read",
+                ) as pool:
+                    outcomes = list(pool.map(self._execute_tool_timed, tool_use_blocks))
+                parallel_results = iter(outcomes)
 
             # Every tool_use block MUST get a tool_result, even if the user
             # stopped mid-turn — an unpaired tool_use 400s the next request. So
@@ -1161,22 +1669,36 @@ class AgentCore:
             # is_processing.
             for block in assistant_content:
                 if block.type == "text":
-                    callback = (
-                        on_intermediate_text_callback
-                        if has_tool_use and on_intermediate_text_callback is not None
-                        else on_text_callback
-                    )
-                    callback(block.text)
+                    if not parallel_read_batch:
+                        callback = (
+                            on_intermediate_text_callback
+                            if has_tool_use and on_intermediate_text_callback is not None
+                            else on_text_callback
+                        )
+                        callback(block.text)
 
                 elif block.type == "tool_use":
-                    if self.is_processing:
+                    if finalizing:
+                        # A provider should not emit tool calls when no schemas
+                        # were supplied. Pair the unexpected block for valid
+                        # history, but never execute work beyond the budget.
+                        result = (
+                            "Tool execution skipped because the tool budget was "
+                            "reached. Provide the final summary without tools."
+                        )
+                    elif parallel_read_batch:
+                        result, duration_ms = next(parallel_results)
+                        on_tool_result_callback(
+                            block.name, block.input, result, duration_ms
+                        )
+                    elif self.is_processing:
                         # Notify about tool call
                         on_tool_call_callback(block.name, block.input)
 
                         # Execute tool (timed, so the UI can log/analyse performance)
-                        t0 = time.monotonic()
-                        result = self.tool_executor.execute(block.name, block.input)
-                        duration_ms = int((time.monotonic() - t0) * 1000)
+                        result, duration_ms = self._execute_tool_timed(block)
+                        if block.name not in READ_ONLY_TOOLS:
+                            self.invalidate_environment_cache()
 
                         # The UI gets the full result; the model gets a size-capped
                         # copy so one huge output can't dominate the context window.
@@ -1184,12 +1706,19 @@ class AgentCore:
                     else:
                         result = "Tool execution was cancelled by the user."
 
+                    model_result = self._truncate(result)
                     tool_results.append({
                         "type": "tool_result",
                         "tool_use_id": block.id,
-                        "content": self._truncate(result),
+                        "content": model_result,
                         "is_error": self._tool_result_failed(result),
                     })
+                    if not finalizing:
+                        turn_observations.append(
+                            self._tool_observation_fingerprint(
+                                block.name, block.input, model_result
+                            )
+                        )
 
             if truncated:
                 on_error_callback(
@@ -1201,8 +1730,59 @@ class AgentCore:
                 # Feed the (always-paired) results back. Stop the loop if the user
                 # cancelled or the reply was truncated; otherwise continue so the
                 # model can act on the results.
+                warning_turn = max(
+                    1, self._MAX_MODEL_TURNS - self._MODEL_TURN_WARNING_MARGIN
+                )
+                if not finalizing and model_turns == warning_turn:
+                    remaining = self._MAX_MODEL_TURNS - model_turns
+                    tool_results.append({
+                        "type": "text",
+                        "text": (
+                            f"Execution budget notice: {remaining} tool-enabled model "
+                            "turns remain. Stop expanding scope; finish the current "
+                            "high-impact change, run the narrowest necessary checks, "
+                            "and provide the final answer. Batch independent work."
+                        ),
+                    })
                 self.messages.append({"role": "user", "content": tool_results})
                 if not self.is_processing or truncated:
                     break
+                if finalizing:
+                    fallback = (
+                        "I reached this request's tool budget. Work completed so far "
+                        "and its tool results are saved, but the model did not produce "
+                        "a final summary. Please review the latest results or ask me "
+                        "to continue with the remaining work."
+                    )
+                    self.messages.append({
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": fallback}],
+                    })
+                    on_text_callback(fallback)
+                    break
+
+                if turn_observations and all(
+                    observation in seen_tool_observations
+                    for observation in turn_observations
+                ):
+                    stale_tool_turns += 1
+                else:
+                    stale_tool_turns = 0
+                seen_tool_observations.update(turn_observations)
+                if stale_tool_turns >= self._MAX_STALE_TOOL_TURNS:
+                    finalize_reason = (
+                        "Multiple tool turns repeated observations already seen in "
+                        "this request without producing new information."
+                    )
             else:
+                if finalizing and not has_visible_text:
+                    fallback = (
+                        "I reached this request's tool budget. Work and tool results "
+                        "up to this point are saved, but no final summary was returned. "
+                        "Please ask me to continue if more work is needed."
+                    )
+                    self.messages[-1]["content"].append(
+                        {"type": "text", "text": fallback}
+                    )
+                    on_text_callback(fallback)
                 break
